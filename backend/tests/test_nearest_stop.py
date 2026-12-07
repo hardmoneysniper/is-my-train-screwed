@@ -81,6 +81,16 @@ def test_find_by_name_still_requires_the_words_to_actually_appear():
     assert result == []
 
 
+def test_find_by_name_does_not_match_mid_word():
+    # Real bug found live (2026-12-07): "lga" (a common LaGuardia
+    # shorthand) matched "EINSTEIN LOOP/ELGAR PL" purely because "lga" is
+    # a character substring of "elgar" -- nowhere near LaGuardia. The
+    # match must start at a real word boundary.
+    index = _make_index("EINSTEIN LOOP/ELGAR PL", "LGA/MARINE AIR TERMINAL")
+    result = index.find_by_name("lga")
+    assert [s["stop_name"] for s in result] == ["LGA/MARINE AIR TERMINAL"]
+
+
 def _write_stops_zip(zip_path, rows):
     csv_lines = ["stop_id,stop_name,stop_lat,stop_lon"]
     for stop_id, stop_name, lat, lon in rows:

@@ -88,9 +88,23 @@ class StopIndex:
         ignoring punctuation/spacing differences (see _normalize_for_search
         -- e.g. "Lexington Av 63" matches "Lexington Av/63 St"), sorted
         alphabetically by stop_name, capped at limit. Still a plain
-        substring check, not edit-distance/probabilistic fuzzy matching."""
+        substring check, not edit-distance/probabilistic fuzzy matching.
+
+        2026-12-07 real bug, found live: a plain `in` check matches
+        anywhere, including mid-word -- "lga" (a common LaGuardia
+        shorthand) matched "EINSTEIN LOOP/ELGAR PL" purely because "lga"
+        happens to appear inside "elgar", nowhere near LaGuardia. Anchored
+        with a leading \\b so the match must start at a real word
+        boundary -- "lga" no longer matches mid-word inside "elgar" (no
+        boundary between "e" and "l"), while still matching "LGA/Marine
+        Air Terminal" (a real word start) and the Lexington Av/63 St case
+        above (also a real word start). Deliberately only anchors the
+        START, not the end, so a query can still match a word's prefix
+        (unneeded for any case tested so far, but no reason to disallow
+        it) -- still deterministic, not fuzzy."""
         query_norm = _normalize_for_search(query)
-        matches = [s for s in self._stops if query_norm in _normalize_for_search(s["stop_name"])]
+        pattern = re.compile(r"\b" + re.escape(query_norm))
+        matches = [s for s in self._stops if pattern.search(_normalize_for_search(s["stop_name"]))]
         matches.sort(key=lambda s: s["stop_name"])
         return matches[:limit]
 
