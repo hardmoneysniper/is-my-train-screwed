@@ -1005,6 +1005,119 @@ async def test_successful_cancel_exposes_destination_name_only_when_lat_lon_abse
     assert parsed["original_destination"] == {"name": "Lex/63", "lat": None, "lon": None}
 
 
+# --- Groundedness check: hallucinated tool-use completion claims (2026-12-07) ---
+# Live-reproduced, repeatedly: the model sometimes narrates "I'm monitoring
+# your trip... you're all set!" having never actually called
+# create_monitored_trip this turn (confirmed via [tool-trace] logs: zero
+# tool calls at all, a plain-text response claiming a completed action).
+# User's explicit ask: "add harnesses... to call the right tool at the
+# right time and never fabricate anything" -- researched the failure class
+# (hallucinated tool-use completion claims) before building this; the
+# converging pattern is to treat the tool-call log as ground truth and
+# check final text against it, never trust narration alone.
+
+
+@pytest.mark.asyncio
+async def test_monitoring_claim_with_no_create_call_is_replaced_with_honest_error():
+    # Exact fabricated text from this session's live incident.
+    final_response = MagicMock(
+        stop_reason="end_turn",
+        content=[MagicMock(
+            type="text",
+            text="I'm monitoring your trip from Grand Central-42 St to 161 St-Yankee Stadium. You're all set to go!",
+        )],
+        usage=_fake_usage(),
+    )
+    with patch("app.agents.conversation_agent.OTPClient.plan_route", new_callable=AsyncMock), \
+         patch("app.agents.conversation_agent.AsyncAnthropic") as mock_anthropic_cls:
+        mock_anthropic_cls.return_value.messages.create = AsyncMock(return_value=final_response)
+        agent = ConversationAgent()
+        reply = await agent.respond("yes please monitor it", conversation_history=[], anonymous_id="anon-1")
+
+    assert "NOT actually created" in reply
+    assert "monitoring your trip" not in reply.lower()
+
+
+@pytest.mark.asyncio
+async def test_monitoring_claim_after_a_real_create_call_passes_through():
+    import json
+    create_response = MagicMock(
+        stop_reason="tool_use",
+        content=[_tool_use("create_monitored_trip", "tool_1", {})],
+        usage=_fake_usage(),
+    )
+    final_response = MagicMock(
+        stop_reason="end_turn",
+        content=[MagicMock(type="text", text="I'm monitoring your trip. You're all set!")],
+        usage=_fake_usage(),
+    )
+    with patch("app.agents.conversation_agent.OTPClient.plan_route", new_callable=AsyncMock), \
+         patch.object(ConversationAgent, "_handle_create_monitored_trip",
+                      new_callable=AsyncMock, return_value=json.dumps({"trip_id": 1, "depart_by_ts": None, "deadline_missed": False, "earliest_arrival_ts": None})), \
+         patch("app.agents.conversation_agent.AsyncAnthropic") as mock_anthropic_cls:
+        mock_anthropic_cls.return_value.messages.create = AsyncMock(side_effect=[create_response, final_response])
+        agent = ConversationAgent()
+        reply = await agent.respond("yes please monitor it", conversation_history=[], anonymous_id="anon-1")
+
+    assert reply == "I'm monitoring your trip. You're all set!"
+
+
+@pytest.mark.asyncio
+async def test_monitoring_offer_question_is_never_flagged_as_a_false_claim():
+    # A question/offer must never trigger the groundedness check -- only
+    # a positive completion statement should.
+    final_response = MagicMock(
+        stop_reason="end_turn",
+        content=[MagicMock(type="text", text="Would you like me to monitor this trip for disruptions?")],
+        usage=_fake_usage(),
+    )
+    with patch("app.agents.conversation_agent.OTPClient.plan_route", new_callable=AsyncMock), \
+         patch("app.agents.conversation_agent.AsyncAnthropic") as mock_anthropic_cls:
+        mock_anthropic_cls.return_value.messages.create = AsyncMock(return_value=final_response)
+        agent = ConversationAgent()
+        reply = await agent.respond("plan my trip", conversation_history=[], anonymous_id="anon-1")
+
+    assert reply == "Would you like me to monitor this trip for disruptions?"
+
+
+@pytest.mark.asyncio
+async def test_monitoring_decline_explanation_is_never_flagged_as_a_false_claim():
+    # A legitimate decline/explanation mentioning "monitor" must pass
+    # through unmodified -- only a real "it's done" statement is a claim.
+    final_response = MagicMock(
+        stop_reason="end_turn",
+        content=[MagicMock(
+            type="text",
+            text="I can't monitor this trip yet since the destination hasn't been confirmed.",
+        )],
+        usage=_fake_usage(),
+    )
+    with patch("app.agents.conversation_agent.OTPClient.plan_route", new_callable=AsyncMock), \
+         patch("app.agents.conversation_agent.AsyncAnthropic") as mock_anthropic_cls:
+        mock_anthropic_cls.return_value.messages.create = AsyncMock(return_value=final_response)
+        agent = ConversationAgent()
+        reply = await agent.respond("monitor it", conversation_history=[], anonymous_id="anon-1")
+
+    assert "can't monitor" in reply
+
+
+@pytest.mark.asyncio
+async def test_cancellation_claim_with_no_cancel_call_is_replaced_with_honest_error():
+    final_response = MagicMock(
+        stop_reason="end_turn",
+        content=[MagicMock(type="text", text="I've cancelled your trip. Have a great day!")],
+        usage=_fake_usage(),
+    )
+    with patch("app.agents.conversation_agent.OTPClient.plan_route", new_callable=AsyncMock), \
+         patch("app.agents.conversation_agent.AsyncAnthropic") as mock_anthropic_cls:
+        mock_anthropic_cls.return_value.messages.create = AsyncMock(return_value=final_response)
+        agent = ConversationAgent()
+        reply = await agent.respond("cancel my trip", conversation_history=[], anonymous_id="anon-1")
+
+    assert "may still be active" in reply
+    assert "cancelled your trip" not in reply.lower()
+
+
 def test_tool_descriptions_mention_ferry():
     from app.agents.tools import FIND_STOP_TOOL, PLAN_ROUTE_TOOL
     assert "ferry" in PLAN_ROUTE_TOOL["description"].lower()

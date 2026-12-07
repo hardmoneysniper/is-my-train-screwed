@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import re
 from datetime import datetime, timezone
 from anthropic import AsyncAnthropic
 from app.config import settings
@@ -343,6 +344,35 @@ _SYSTEM_BLOCKS = [{
 }]
 
 
+# Hallucinated tool-use completion claims (2026-12-07, live-reproduced
+# repeatedly -- see respond()'s created_trip_this_turn comment). These
+# are deliberately narrow, positive-affirmation patterns, not a blanket
+# "mentions monitoring/cancelling" check -- a legitimate decline or
+# explanation (e.g. "I can't monitor this without a confirmed
+# destination") must never be mistaken for a completion claim, only a
+# real "it's done" statement should be.
+_TRIP_MONITORED_CLAIM_RE = re.compile(
+    r"\b(i'?m|i am|i'?ll|i will|you'?re|you are|now)\s+(now\s+)?monitoring\b"
+    r"|monitoring (has|is)\s*(been\s+)?(set up|started|active)"
+    r"|you'?re\s+(all set|good to go|covered)",
+    re.IGNORECASE,
+)
+_TRIP_CANCELLED_CLAIM_RE = re.compile(
+    r"\b(i'?ve|i have)\s+cancell?ed\b"
+    r"|your trip (has|is)\s+(been\s+)?cancell?ed"
+    r"|(i'?m|i am)\s+no longer\s+(monitoring|watching|tracking)",
+    re.IGNORECASE,
+)
+
+
+def _claims_trip_now_monitored(text: str) -> bool:
+    return bool(_TRIP_MONITORED_CLAIM_RE.search(text))
+
+
+def _claims_trip_now_cancelled(text: str) -> bool:
+    return bool(_TRIP_CANCELLED_CLAIM_RE.search(text))
+
+
 def _trip_summary(trip: MonitoredTrip) -> dict:
     """A small, server-built, real-fields-only summary for the LLM to relay
     verbatim when asking the user to disambiguate between multiple active
@@ -595,6 +625,22 @@ class ConversationAgent:
                 return True  # ambiguous result -- never auto-usable, no matter the turn
             return not conversation_history  # a single candidate, but never yet shown to the user
 
+        # 2026-12-07 (user, "add harnesses... never fabricate anything"):
+        # live-reproduced, repeatedly -- the model sometimes narrates "I'm
+        # monitoring your trip... you're all set!" having never actually
+        # called create_monitored_trip at all this turn (confirmed via
+        # [tool-trace] logs: zero tool calls, a plain-text response
+        # claiming a completed action). Researched this exact failure
+        # class (hallucinated tool-use completion claims) before building
+        # a fix -- the converging pattern across multiple sources is to
+        # treat the tool-call log as ground truth and check the final
+        # text against it, never trust narration alone. This tracks
+        # whether each state-changing tool genuinely succeeded this turn;
+        # _verify_completion_claims below checks the final text against
+        # it.
+        created_trip_this_turn = False
+        cancelled_trip_this_turn = False
+
         while response.stop_reason == "tool_use":
             tool_uses = [b for b in response.content if b.type == "tool_use"]
             tool_results = []
@@ -647,8 +693,10 @@ class ConversationAgent:
                     content = json.dumps(place_result)
                 elif tool_use.name == "create_monitored_trip":
                     content = await self._handle_create_monitored_trip(tool_use.input, last_itineraries, anonymous_id)
+                    created_trip_this_turn = created_trip_this_turn or "error" not in json.loads(content)
                 elif tool_use.name == "cancel_monitored_trip":
                     content = self._handle_cancel_monitored_trip(tool_use.input, anonymous_id)
+                    cancelled_trip_this_turn = cancelled_trip_this_turn or json.loads(content).get("cancelled") is True
                 else:
                     content = json.dumps({"error": f"unknown tool: {tool_use.name}"})
                 # Standing diagnostic (2026-11-16, user request, kept intentionally --
@@ -670,6 +718,26 @@ class ConversationAgent:
             response = await self._create(messages)
 
         reply_text = extract_text(response)
+
+        # Groundedness check (2026-12-07, user: "add harnesses... never
+        # fabricate anything" -- researched this exact failure class
+        # before building it, see the commit message for sources). The
+        # tool-call log is ground truth; if the final text claims a
+        # state-changing action completed that never actually succeeded
+        # this turn, the claim is replaced with an honest failure
+        # message rather than ever reaching the rider -- a false "you're
+        # protected by monitoring" belief is the one genuinely dangerous
+        # false positive this product can produce.
+        if _claims_trip_now_monitored(reply_text) and not created_trip_this_turn:
+            reply_text = (
+                "Something went wrong setting up monitoring for that trip — it was NOT "
+                "actually created. Please ask me to monitor it again."
+            )
+        elif _claims_trip_now_cancelled(reply_text) and not cancelled_trip_this_turn:
+            reply_text = (
+                "Something went wrong cancelling that trip — it may still be active. "
+                "Please ask me to cancel it again."
+            )
 
         # Claim happens LAST, only once the reply is guaranteed to be
         # returned -- never at the top of respond(), before the LLM turn(s).
