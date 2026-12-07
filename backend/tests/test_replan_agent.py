@@ -65,6 +65,18 @@ def patch_indexes(monkeypatch, route_index, stop_index):
     monkeypatch.setattr("app.agents.replan_agent.get_stop_index", lambda: stop_index)
 
 
+@pytest.fixture(autouse=True)
+def _otp_always_awake(monkeypatch):
+    # 2026-12-07: replan_trip now gates its OTP call on ensure_otp_awake()
+    # (see that function's own comment for the real bug this fixed) --
+    # same "otp already up" default every existing test in this file
+    # exercises, matching test_conversation_agent.py's identical fixture.
+    # The one test that needs the "still starting up" path overrides this.
+    monkeypatch.setattr(
+        "app.agents.replan_agent.ensure_otp_awake", AsyncMock(return_value=True)
+    )
+
+
 # --- helpers -------------------------------------------------------------
 
 
@@ -271,6 +283,48 @@ def test_build_notification_includes_condensed_walk_directions():
     text = _build_notification(itinerary, [], None)
 
     assert "turn left on main st" in text.lower()
+
+
+def test_build_notification_includes_board_instructions_per_transit_leg():
+    # Real gap found live (2026-12-07): the notification used to narrate
+    # ONLY walk legs here, leaving every transit leg represented purely by
+    # the abstract "now via N -> M60-SBS" summary -- no boarding
+    # instruction, no headsign, no "get off at" stop at all.
+    from app.agents.replan_agent import _build_notification
+
+    itinerary = Itinerary(duration_seconds=900, legs=[
+        Leg(
+            mode="SUBWAY", route_short_name="N", headsign="Astoria-Ditmars Blvd",
+            from_stop_id="mtasbwy:A1", from_stop_name="Roosevelt Island",
+            to_stop_id="mtasbwy:A2", to_stop_name="Transfer Stop",
+            start_time_ms=_local_ms(2026, 9, 1, 8), end_time_ms=_local_ms(2026, 9, 1, 8, 8),
+        ),
+        Leg(
+            mode="BUS", route_short_name="M60-SBS", headsign="LaGuardia Airport",
+            from_stop_id="mtabc:A2", from_stop_name="Transfer Stop",
+            to_stop_id="mtabc:A3", to_stop_name="LaGuardia/Terminal B",
+            start_time_ms=_local_ms(2026, 9, 1, 8, 10), end_time_ms=_local_ms(2026, 9, 1, 8, 20),
+        ),
+    ])
+
+    text = _build_notification(itinerary, [], None)
+
+    assert "Board the N toward Astoria-Ditmars Blvd, get off at Transfer Stop." in text
+    assert "Board the M60-SBS toward LaGuardia Airport, get off at LaGuardia/Terminal B." in text
+
+
+def test_build_notification_board_instruction_omits_toward_when_headsign_missing():
+    from app.agents.replan_agent import _build_notification
+
+    itinerary = Itinerary(duration_seconds=600, legs=[
+        _subway_leg("F", "A1", "A3", "Roosevelt Island", "Lex/63",
+                    _local_ms(2026, 9, 1, 8), _local_ms(2026, 9, 1, 8, 10)),
+    ])
+
+    text = _build_notification(itinerary, [], None)
+
+    assert "Board the F, get off at Lex/63." in text
+    assert "toward" not in text
 
 
 # --- Test 1: zero-transfer trip reroutes into a real transfer risk -------
@@ -489,6 +543,37 @@ async def test_unresolvable_stop_skips_without_calling_plan_route_or_writing(con
 
     assert result is None
     mock_plan.assert_not_called()
+
+    row = conn.execute("SELECT itinerary_snapshot, pending_notification FROM monitored_trips WHERE id = ?", (trip.id,)).fetchone()
+    assert Itinerary.model_validate_json(row["itinerary_snapshot"]) == old_itinerary
+    assert row["pending_notification"] is None
+
+
+# --- Test 5b: OTP still asleep -- honest skip, never a raw connection error ---
+# Real bug found live (2026-12-07): this call had no ensure_otp_awake()
+# guard at all, unlike every other OTP call site in this codebase -- the
+# background Trip Monitor's poll loop was hitting a raw httpx connection
+# error every cycle whenever OTP's on-demand wake/sleep watchdog had put
+# it to sleep (its normal, expected state between live /chat requests).
+
+
+@pytest.mark.asyncio
+async def test_otp_still_starting_up_skips_without_calling_plan_route_or_writing(conn, monkeypatch):
+    old_itinerary = Itinerary(
+        duration_seconds=600,
+        legs=[_subway_leg("F", "A1", "A3", "Roosevelt Island", "Lex/63",
+                           _local_ms(2026, 8, 24, 8, 0), _local_ms(2026, 8, 24, 8, 10))],
+    )
+    trip = _create_trip(conn, old_itinerary)
+    monkeypatch.setattr(
+        "app.agents.replan_agent.ensure_otp_awake", AsyncMock(return_value=False)
+    )
+
+    with patch("app.agents.replan_agent.OTPClient.plan_route", new_callable=AsyncMock) as mock_plan:
+        result = await replan_trip(trip, "alert", conn=conn)
+
+    assert result is None
+    mock_plan.assert_not_called()  # never even attempted while OTP is still starting up
 
     row = conn.execute("SELECT itinerary_snapshot, pending_notification FROM monitored_trips WHERE id = ?", (trip.id,)).fetchone()
     assert Itinerary.model_validate_json(row["itinerary_snapshot"]) == old_itinerary

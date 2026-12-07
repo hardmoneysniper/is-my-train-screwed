@@ -1229,6 +1229,15 @@ def test_system_prompt_gives_named_place_precedence_over_location_marker():
     assert "never substitute the marker's coordinates for a place the user actually named" in SYSTEM_PROMPT
 
 
+def test_system_prompt_redirects_unrelated_questions_to_one_line():
+    # User's explicit ask (2026-12-07): an off-topic message should get
+    # exactly one redirect line, never engagement with the off-topic
+    # content. Can't unit-test LLM prose compliance itself -- only that
+    # the instruction and its exact required wording are present.
+    assert "I don't understand your question. Please give me your origin and destination." in SYSTEM_PROMPT
+    assert "do not engage with it, answer it, or explain that it's off-topic" in SYSTEM_PROMPT
+
+
 @pytest.mark.asyncio
 async def test_no_user_location_key_when_not_given(monkeypatch):
     agent = ConversationAgent()
@@ -1363,6 +1372,153 @@ async def test_find_place_tool_forwards_near_lat_lon_when_the_model_supplies_the
     mock_find_place.assert_awaited_once_with(
         "pharmacy", "a pharmacy near me", bias_lat=40.7597, bias_lon=-73.9532
     )
+
+
+# --- Confirmation gate: force no skipping the ask-before-plan step (2026-12-07) ---
+# Real bug, live-reproduced during testing: find_place/find_stop returning an
+# ambiguous or never-before-shown resolution was sometimes fed straight into
+# plan_route in the same turn, skipping the explicit confirm-first step
+# SYSTEM_PROMPT already asks for. Prompt wording alone reproduced the skip
+# live even with that instruction in place -- these tests exercise the hard,
+# code-level gate added instead.
+
+
+@pytest.mark.asyncio
+async def test_plan_route_blocked_when_find_place_result_is_ambiguous(monkeypatch):
+    agent = ConversationAgent()
+    captured_messages = []
+
+    async def fake_create(messages):
+        captured_messages.append(messages)
+        if len(captured_messages) == 1:
+            return _tool_use_response("find_place", {"query": "Koreatown"})
+        if len(captured_messages) == 2:
+            return _tool_use_response("plan_route", {
+                "from_lat": 40.7476419, "from_lon": -73.9865157,
+                "to_lat": 40.773008, "to_lon": -73.872411,
+            })
+        return _text_response("Which Koreatown location did you mean?")
+
+    monkeypatch.setattr(agent, "_create", fake_create)
+    monkeypatch.setattr(
+        "app.agents.conversation_agent.resolve_location_description",
+        AsyncMock(return_value="Koreatown"),
+    )
+    monkeypatch.setattr(
+        "app.agents.conversation_agent.find_place",
+        AsyncMock(return_value=[
+            {"lat": 40.7476419, "lon": -73.9865157, "formatted": "Manhattan, Koreatown"},
+            {"lat": 40.75061, "lon": -73.98768, "formatted": "Koreatown, Midtown West"},
+        ]),
+    )
+    mock_plan_route = AsyncMock(return_value=[])
+    monkeypatch.setattr(agent._otp, "plan_route", mock_plan_route)
+
+    await agent.respond("Koreatown to LaGuardia", [], "anon-1")
+
+    mock_plan_route.assert_not_awaited()
+    tool_result_content = captured_messages[2][-1]["content"][0]["content"]
+    assert "error" in tool_result_content
+    assert "confirm" in tool_result_content.lower()
+    assert "origin" in tool_result_content  # the ambiguous side is named
+
+
+@pytest.mark.asyncio
+async def test_plan_route_blocked_on_first_message_even_with_a_single_candidate(monkeypatch):
+    # Even an unambiguous single match must still get an explicit confirm
+    # round on the very first message -- there's no way the user could
+    # have already confirmed anything they've never been shown.
+    agent = ConversationAgent()
+    captured_messages = []
+
+    async def fake_create(messages):
+        captured_messages.append(messages)
+        if len(captured_messages) == 1:
+            return _tool_use_response("find_stop", {"query": "LaGuardia Terminal C"})
+        if len(captured_messages) == 2:
+            return _tool_use_response("plan_route", {
+                "from_lat": 40.756552, "from_lon": -73.955881,
+                "to_lat": 40.770292, "to_lon": -73.864519,
+            })
+        return _text_response("Did you mean LaGuardia/Terminal C?")
+
+    monkeypatch.setattr(agent, "_create", fake_create)
+    monkeypatch.setattr(
+        agent, "_otp",
+        MagicMock(plan_route=AsyncMock(return_value=[])),
+    )
+    with patch("app.routing.nearest_stop.StopIndex.find_by_name", return_value=[
+        {"stop_id": "503848", "stop_name": "LAGUARDIA/TERMINAL C", "lat": 40.770292, "lon": -73.864519},
+    ]):
+        await agent.respond("Cornell Tech to LaGuardia Terminal C", [], "anon-1")
+
+    agent._otp.plan_route.assert_not_awaited()
+    tool_result_content = captured_messages[2][-1]["content"][0]["content"]
+    assert "error" in tool_result_content
+    assert "destination" in tool_result_content
+
+
+@pytest.mark.asyncio
+async def test_plan_route_allowed_for_a_single_candidate_on_a_later_turn(monkeypatch):
+    # Same single-candidate resolution as above, but this time it's not
+    # the first message -- conversation_history is non-empty, so the user
+    # has already had a chance to see and confirm a prior turn's question.
+    agent = ConversationAgent()
+    captured_messages = []
+
+    mock_plan_route = AsyncMock(return_value=[])
+    monkeypatch.setattr(agent._otp, "plan_route", mock_plan_route)
+    history = [
+        {"role": "user", "content": "Cornell Tech to LaGuardia Terminal C"},
+        {"role": "assistant", "content": "Did you mean LaGuardia/Terminal C? Reply YES if correct."},
+    ]
+
+    async def fake_create_v2(messages):
+        captured_messages.append(messages)
+        if len(captured_messages) == 1:
+            return _tool_use_response("find_stop", {"query": "LaGuardia Terminal C"})
+        if len(captured_messages) == 2:
+            return _tool_use_response("plan_route", {
+                "from_lat": 40.756552, "from_lon": -73.955881,
+                "to_lat": 40.770292, "to_lon": -73.864519,
+            })
+        return _text_response("Here's your route.")
+
+    monkeypatch.setattr(agent, "_create", fake_create_v2)
+    with patch("app.routing.nearest_stop.StopIndex.find_by_name", return_value=[
+        {"stop_id": "503848", "stop_name": "LAGUARDIA/TERMINAL C", "lat": 40.770292, "lon": -73.864519},
+    ]):
+        await agent.respond("yes", history, "anon-1")
+
+    mock_plan_route.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_plan_route_allowed_when_coordinates_match_the_user_location_marker(monkeypatch):
+    # The device-location marker is already exact -- it must never be
+    # blocked by this gate, even on the very first message.
+    agent = ConversationAgent()
+    captured_messages = []
+
+    async def fake_create(messages):
+        captured_messages.append(messages)
+        if len(captured_messages) == 1:
+            return _tool_use_response("plan_route", {
+                "from_lat": 40.7597, "from_lon": -73.9532,
+                "to_lat": 40.773008, "to_lon": -73.872411,
+            })
+        return _text_response("Here's your route.")
+
+    monkeypatch.setattr(agent, "_create", fake_create)
+    mock_plan_route = AsyncMock(return_value=[])
+    monkeypatch.setattr(agent._otp, "plan_route", mock_plan_route)
+
+    await agent.respond(
+        "plan a route from here", [], "anon-1",
+        user_location={"lat": 40.7597, "lon": -73.9532},
+    )
+
+    mock_plan_route.assert_awaited_once()
 
 
 @pytest.mark.asyncio

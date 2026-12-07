@@ -54,6 +54,15 @@ async def _run_feedback_triage(feedback_id: int) -> None:
 CITATION_FOOTER_TEMPLATE = "*Based on {n} observed patterns in the last {window_days} days.*"
 
 SYSTEM_PROMPT = (
+    "You are a NYC transit trip advisor. If the user's message is unrelated "
+    "to planning or managing a transit trip (e.g. small talk, a general "
+    "knowledge question, a request to do something this product doesn't "
+    "do), do not engage with it, answer it, or explain that it's off-topic "
+    "— respond with exactly this one line and nothing else: \"I don't "
+    "understand your question. Please give me your origin and "
+    "destination.\" Never call a tool for an unrelated message. This "
+    "applies every time an unrelated message appears, not just the first "
+    "one.\n\n"
     "You are a NYC transit trip advisor. You never invent routes, durations, "
     "or probabilities — always call plan_route and narrate its exact result. "
     "After planning a route, call get_risk to check its transfers. If it "
@@ -515,12 +524,64 @@ class ConversationAgent:
         response = await self._create(messages)
         last_itineraries: list[Itinerary] = []
 
+        # 2026-12-07 (user, "force no skips of steps"): live-reproduced bug
+        # -- find_place/find_stop returning an ambiguous (>1 candidate) or
+        # never-before-shown resolution was sometimes fed straight into
+        # plan_route in the SAME turn, skipping the explicit confirm-first
+        # step SYSTEM_PROMPT already asks for (even a single candidate is
+        # supposed to get a "Did you mean X? Reply YES" round first).
+        # Prompt wording alone wasn't reliable enough -- it reproduced live
+        # even with that instruction in place. This is a hard, code-level
+        # gate instead of hoping the model remembers: track every candidate
+        # this call's own find_stop/find_address/find_place calls return,
+        # and refuse plan_route (forcing the model to ask instead) whenever
+        # one of its coordinates traces back to an ambiguous result, or to
+        # ANY result on literally the first message of a conversation --
+        # there is no way the user could have confirmed anything yet. A
+        # coordinate that doesn't trace back to any find_* call this turn
+        # (e.g. the user's own [User's current location] marker, or a
+        # re-plan using an already-confirmed itinerary's coordinates) is
+        # left alone -- out of scope for this gate, not the bug observed.
+        candidate_ambiguous: dict[tuple[float, float], bool] = {}
+
+        def _record_candidates(points: list[tuple[float, float]]) -> None:
+            ambiguous = len(points) > 1
+            for lat, lon in points:
+                key = (round(lat, 6), round(lon, 6))
+                candidate_ambiguous[key] = candidate_ambiguous.get(key, False) or ambiguous
+
+        def _needs_confirmation(lat: float, lon: float) -> bool:
+            if user_location is not None and abs(lat - user_location["lat"]) < 1e-6 and abs(lon - user_location["lon"]) < 1e-6:
+                return False  # the device-location marker is already exact, never needs confirming
+            key = (round(lat, 6), round(lon, 6))
+            if key not in candidate_ambiguous:
+                return False
+            if candidate_ambiguous[key]:
+                return True  # ambiguous result -- never auto-usable, no matter the turn
+            return not conversation_history  # a single candidate, but never yet shown to the user
+
         while response.stop_reason == "tool_use":
             tool_uses = [b for b in response.content if b.type == "tool_use"]
             tool_results = []
             for tool_use in tool_uses:
                 if tool_use.name == "plan_route":
-                    if await ensure_otp_awake():
+                    unconfirmed = [
+                        side for side, lat, lon in (
+                            ("origin", tool_use.input.get("from_lat"), tool_use.input.get("from_lon")),
+                            ("destination", tool_use.input.get("to_lat"), tool_use.input.get("to_lon")),
+                        )
+                        if lat is not None and lon is not None and _needs_confirmation(lat, lon)
+                    ]
+                    if unconfirmed:
+                        content = json.dumps({
+                            "error": (
+                                f"the {' and '.join(unconfirmed)} location hasn't been confirmed with the "
+                                "user yet -- it's either ambiguous or was never shown to them. Ask them to "
+                                "confirm which one they meant (never pick one yourself), then call "
+                                "plan_route again once they reply."
+                            )
+                        })
+                    elif await ensure_otp_awake():
                         itineraries = await self._otp.plan_route(**tool_use.input)
                         last_itineraries = itineraries
                         content = json.dumps([it.model_dump() for it in itineraries])
@@ -532,9 +593,12 @@ class ConversationAgent:
                     content = self._handle_get_risk(tool_use.input, last_itineraries)
                 elif tool_use.name == "find_stop":
                     matches = get_stop_index().find_by_name(tool_use.input["query"])
+                    _record_candidates([(m["lat"], m["lon"]) for m in matches])
                     content = json.dumps(matches)
                 elif tool_use.name == "find_address":
                     result = await geocode_address(tool_use.input["address"])
+                    if result is not None:
+                        _record_candidates([(result["lat"], result["lon"])])
                     content = json.dumps(result)
                 elif tool_use.name == "find_place":
                     original_query = tool_use.input["query"]
@@ -544,6 +608,7 @@ class ConversationAgent:
                         bias_lat=tool_use.input.get("near_lat"),
                         bias_lon=tool_use.input.get("near_lon"),
                     )
+                    _record_candidates([(c["lat"], c["lon"]) for c in place_result])
                     content = json.dumps(place_result)
                 elif tool_use.name == "create_monitored_trip":
                     content = await self._handle_create_monitored_trip(tool_use.input, last_itineraries, anonymous_id)

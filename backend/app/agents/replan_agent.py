@@ -49,6 +49,7 @@ from app.agents.conversation_agent import CITATION_FOOTER_TEMPLATE
 from app.config import settings
 from app.models.monitoring import MonitoredTrip
 from app.models.transit import Itinerary, WalkStep
+from app.otp_lifecycle import ensure_otp_awake
 from app.risk_engine import LOCAL_TZ
 from app.routing.nearest_stop import get_stop_index
 from app.routing.otp_client import OTPClient
@@ -131,27 +132,44 @@ def _format_departure_clock(depart_by_ts: int) -> str:
     return hour_minute
 
 
+def _leg_narration(leg) -> str | None:
+    """One leg's actionable instruction, in itinerary order -- a walking
+    leg's condensed directions, or a transit leg's boarding instruction.
+
+    2026-12-07 real gap found live: the notification used to only ever
+    narrate WALK legs here, leaving every transit leg represented purely
+    by its abstract route_summary ("now via N -> M60-SBS") with no
+    boarding instruction at all -- a rider getting this notification knew
+    the route NAMES but never where to board, which direction, or where
+    to get off. Matches the live chat's "board the {route} toward
+    {headsign}" convention (SYSTEM_PROMPT) as closely as a deterministic,
+    no-LLM template reasonably can."""
+    if leg.mode == "WALK":
+        if not leg.steps:
+            return None
+        return condense_walk_steps(leg.steps)
+    board = f"Board the {leg.route_short_name or '?'}"
+    if leg.headsign:
+        board += f" toward {leg.headsign}"
+    return f"{board}, get off at {leg.to_stop_name}."
+
+
 def _build_notification(new_itinerary: Itinerary, new_risks: list, depart_by_ts: int | None) -> str:
     route_summary = _route_summary(new_itinerary)
     citation_risk = next((r for r in new_risks if r.quality == "ok"), None)
 
-    walk_notes = []
-    for leg in new_itinerary.legs:
-        if leg.mode == "WALK" and leg.steps:
-            condensed = condense_walk_steps(leg.steps)
-            if condensed:
-                walk_notes.append(condensed)
-    walk_suffix = f" {' '.join(walk_notes)}" if walk_notes else ""
+    leg_notes = [n for n in (_leg_narration(leg) for leg in new_itinerary.legs) if n]
+    route_suffix = f" {' '.join(leg_notes)}" if leg_notes else ""
 
     if citation_risk is None:
-        text = f"Your trip has been rerouted: now via {route_summary}.{walk_suffix} No transfer risk to report for the new route."
+        text = f"Your trip has been rerouted: now via {route_summary}.{route_suffix} No transfer risk to report for the new route."
         if depart_by_ts is not None:
             text += f" Based on the new route, you should now aim to leave by {_format_departure_clock(depart_by_ts)}."
     else:
         pct = round(citation_risk.p_miss * 100)
         footer = CITATION_FOOTER_TEMPLATE.format(n=round(citation_risk.n), window_days=citation_risk.window_days)
         body = (
-            f"Your trip has been rerouted: now via {route_summary}.{walk_suffix} There's about a "
+            f"Your trip has been rerouted: now via {route_summary}.{route_suffix} There's about a "
             f"{pct}%* chance of missing the {citation_risk.from_route}->{citation_risk.to_route} "
             f"transfer at {citation_risk.transfer_stop_name}."
         )
@@ -214,6 +232,18 @@ async def replan_trip(trip: MonitoredTrip, trigger_reason: str, conn: sqlite3.Co
                 return None
             dest_lat, dest_lon = dest_stop["lat"], dest_stop["lon"]
 
+        # Real bug found live (2026-12-07): this call had no ensure_otp_awake()
+        # guard, unlike every other OTP call site in this codebase -- when
+        # the on-demand wake/sleep watchdog has put OTP to sleep (the
+        # normal, expected state between live /chat routing requests), the
+        # background Trip Monitor's poll loop hit a raw connection error
+        # here instead of a graceful skip, logging "failed to process
+        # trip N" every single poll cycle. False, same as every other
+        # caller, means "still starting up" -- an honest skip (as if OTP
+        # found no route this cycle), never a crash, and never a result
+        # that papers over the real state with a stale/fabricated one.
+        if not await ensure_otp_awake():
+            return None
         otp = OTPClient(base_url=settings.otp_base_url)
         itineraries = await otp.plan_route(
             origin_stop["lat"], origin_stop["lon"], dest_lat, dest_lon
