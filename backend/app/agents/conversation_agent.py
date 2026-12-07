@@ -258,13 +258,23 @@ SYSTEM_PROMPT = (
     "cancel_monitored_trip with no trip_id (same as the Mid-trip "
     "destination change flow below — it auto-resolves their active trip) "
     "so the Trip Monitor never keeps tracking the now-stale original "
-    "itinerary. Then call plan_route fresh from their current location "
-    "(resolve it the same way as any other request — use a [User's "
-    "current location: ...] marker if present, otherwise ask) to their "
-    "original destination — re-resolving it fresh via find_stop/"
-    "find_address/find_place per the rule above, never reused from "
-    "memory of how it was confirmed earlier in this same conversation — "
-    "and narrate whatever OTP actually returns as "
+    "itinerary. A successful cancel's result includes "
+    "original_destination (name, and lat/lon when available) — the real "
+    "destination from that trip's own stored itinerary, not from this "
+    "conversation's memory (a hard refresh clears conversation history "
+    "but not an active trip server-side, so memory of this conversation "
+    "may not even mention it at all — never guess it from context, "
+    "always read it from this field). If lat/lon are present, use them "
+    "directly with plan_route; if only name is present, resolve it via "
+    "find_stop/find_address/find_place first, same as any other request. "
+    "If cancel_monitored_trip instead returns an error (no active trip "
+    "exists), there is no real destination available — don't invent one "
+    "or reuse a place mentioned earlier in this reply; ask the user "
+    "where they're headed instead. Then call plan_route fresh from their "
+    "current location (resolve it the same way as any other request — "
+    "use a [User's current location: ...] marker if present, otherwise "
+    "ask) to that real original destination, and narrate whatever OTP "
+    "actually returns as "
     "the fastest option — never estimate, never assume it must differ "
     "from their original route (the fastest real option might "
     "legitimately be the same one), and never reference the historical "
@@ -439,15 +449,17 @@ class ConversationAgent:
 
     def _handle_cancel_monitored_trip(self, tool_input: dict, anonymous_id: str) -> str:
         trip_id = tool_input.get("trip_id")
+        # Short-lived, independent connection -- not threaded through
+        # respond()'s signature, matching the design doc's "one short
+        # transaction, not one spanning" principle. Always fetched now
+        # (previously only for the no-trip_id auto-resolve path) -- see
+        # original_destination below for why.
+        conn = get_connection()
+        try:
+            active = monitoring.list_active_trips(conn, anonymous_id)
+        finally:
+            conn.close()
         if trip_id is None:
-            # Short-lived, independent connection -- not threaded through
-            # respond()'s signature, matching the design doc's "one short
-            # transaction, not one spanning" principle.
-            conn = get_connection()
-            try:
-                active = monitoring.list_active_trips(conn, anonymous_id)
-            finally:
-                conn.close()
             if len(active) == 0:
                 return json.dumps({"error": "no active trip to cancel"})
             if len(active) > 1:
@@ -455,9 +467,32 @@ class ConversationAgent:
                     "error": "ambiguous",
                     "active_trips": [_trip_summary(t) for t in active],
                 })
-            trip_id = active[0].id
+            trip = active[0]
+            trip_id = trip.id
+        else:
+            trip = next((t for t in active if t.id == trip_id), None)
         cancelled = monitoring.cancel_monitored_trip(trip_id, anonymous_id)
-        return json.dumps({"cancelled": cancelled, "trip_id": trip_id})
+        result = {"cancelled": cancelled, "trip_id": trip_id}
+        # Real bug, live-reported (2026-12-07): the "calculate a faster
+        # route" flow instructs the model to cancel the active trip, then
+        # plan_route fresh "to their original destination" -- but after a
+        # hard refresh wipes conversation_history, the model has no
+        # memory of what that destination even was, and this result used
+        # to tell it nothing either. It fabricated/degraded unpredictably
+        # (the live-reported symptoms: a "faster route" with no real
+        # initial route behind it, mismatched/nonsensical numbers).
+        # Same fix shape as replan_agent.py's own destination resolution:
+        # the stated destination doesn't change over a trip's lifetime,
+        # so it's always safe to read it straight from the cancelled
+        # trip's own stored itinerary -- never from conversation memory.
+        if cancelled and trip is not None:
+            last_leg = trip.itinerary_snapshot.legs[-1]
+            result["original_destination"] = {
+                "name": last_leg.to_stop_name,
+                "lat": last_leg.to_lat,
+                "lon": last_leg.to_lon,
+            }
+        return json.dumps(result)
 
     async def respond(
         self, user_message: str, conversation_history: list[dict], anonymous_id: str,
@@ -664,4 +699,18 @@ class ConversationAgent:
         notification_texts = [row["pending_notification"] for row in claimed]
         if feedback_prompt is not None:
             notification_texts.append(FEEDBACK_REQUEST_TEXT)
-        return "\n\n".join(notification_texts + [reply_text])
+        if not notification_texts:
+            return reply_text
+        # 2026-12-07 real bug, live-reported: this used to be plain string
+        # concatenation with nothing distinguishing a leftover item (a
+        # reroute update on a DIFFERENT monitored trip, or a feedback ask
+        # for one that just ended) from the answer to what the rider just
+        # asked -- it read as if the leftover text were part of, or even
+        # the start of, the current reply. One label covers the whole
+        # prepended block, followed by a clear separator before the real
+        # reply, so it's never mistaken for the current answer.
+        notice_block = (
+            "A quick note about a different trip, unrelated to what you just asked:\n\n"
+            + "\n\n".join(notification_texts)
+        )
+        return f"{notice_block}\n\n---\n\n{reply_text}"

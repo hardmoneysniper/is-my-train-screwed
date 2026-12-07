@@ -893,6 +893,8 @@ async def test_cancel_monitored_trip_mismatched_ownership_relays_false_not_succe
     )
 
     with patch("app.agents.conversation_agent.OTPClient.plan_route", new_callable=AsyncMock), \
+         patch("app.agents.conversation_agent.get_connection"), \
+         patch("app.agents.conversation_agent.monitoring.list_active_trips", return_value=[]), \
          patch("app.agents.conversation_agent.monitoring.cancel_monitored_trip") as mock_cancel, \
          patch("app.agents.conversation_agent.AsyncAnthropic") as mock_anthropic_cls:
         mock_cancel.return_value = False
@@ -907,6 +909,100 @@ async def test_cancel_monitored_trip_mismatched_ownership_relays_false_not_succe
     tool_result_content = tool_result_message["content"][0]["content"]
     import json
     assert json.loads(tool_result_content) == {"cancelled": False, "trip_id": 99}
+
+
+@pytest.mark.asyncio
+async def test_successful_cancel_exposes_original_destination_lat_lon_when_present():
+    # Real bug, live-reported (2026-12-07): the "calculate a faster
+    # route" flow cancels the active trip, then tells the model to
+    # plan_route fresh "to their original destination" -- but after a
+    # hard refresh wipes conversation_history, the model has no memory
+    # of what that destination even was, and this result used to tell
+    # it nothing either (just {"cancelled": true, "trip_id": N}). It
+    # degraded unpredictably instead of using the trip's own real,
+    # stored destination.
+    itinerary = Itinerary(
+        duration_seconds=1800,
+        legs=[
+            Leg(mode="SUBWAY", route_short_name="F", from_stop_name="Union Square",
+                to_stop_name="Coney Island-Stillwell Av", from_stop_id="mtasbwy:R01",
+                to_stop_id="mtasbwy:R02", to_lat=40.5771, to_lon=-73.9813,
+                start_time_ms=0, end_time_ms=1000),
+        ],
+    )
+    trip = MonitoredTrip(
+        id=7, anonymous_id="anon-1", itinerary_snapshot=itinerary, status="active",
+        created_at=datetime(2026, 12, 7, 8, 0, 0, tzinfo=timezone.utc),
+        ttl_expires_at=datetime(2026, 12, 7, 9, 0, 0, tzinfo=timezone.utc),
+    )
+    cancel_response = MagicMock(
+        stop_reason="tool_use",
+        content=[_tool_use("cancel_monitored_trip", "tool_1", {})],
+        usage=_fake_usage(),
+    )
+    final_response = MagicMock(
+        stop_reason="end_turn",
+        content=[MagicMock(type="text", text="Here's your faster route.")],
+        usage=_fake_usage(),
+    )
+
+    with patch("app.agents.conversation_agent.OTPClient.plan_route", new_callable=AsyncMock), \
+         patch("app.agents.conversation_agent.get_connection"), \
+         patch("app.agents.conversation_agent.monitoring.list_active_trips", return_value=[trip]), \
+         patch("app.agents.conversation_agent.monitoring.cancel_monitored_trip", return_value=True), \
+         patch("app.agents.conversation_agent.AsyncAnthropic") as mock_anthropic_cls:
+        mock_client = mock_anthropic_cls.return_value
+        mock_client.messages.create = AsyncMock(side_effect=[cancel_response, final_response])
+
+        agent = ConversationAgent()
+        await agent.respond(
+            "I missed my transfer, give me a faster route", conversation_history=[], anonymous_id="anon-1",
+        )
+
+    import json
+    tool_result_message = mock_client.messages.create.call_args_list[1].kwargs["messages"][-1]
+    parsed = json.loads(tool_result_message["content"][0]["content"])
+    assert parsed["original_destination"] == {
+        "name": "Coney Island-Stillwell Av", "lat": 40.5771, "lon": -73.9813,
+    }
+
+
+@pytest.mark.asyncio
+async def test_successful_cancel_exposes_destination_name_only_when_lat_lon_absent():
+    itinerary = _fake_itinerary()  # to_lat/to_lon both default to None
+    trip = MonitoredTrip(
+        id=8, anonymous_id="anon-1", itinerary_snapshot=itinerary, status="active",
+        created_at=datetime(2026, 12, 7, 8, 0, 0, tzinfo=timezone.utc),
+        ttl_expires_at=datetime(2026, 12, 7, 9, 0, 0, tzinfo=timezone.utc),
+    )
+    cancel_response = MagicMock(
+        stop_reason="tool_use",
+        content=[_tool_use("cancel_monitored_trip", "tool_1", {})],
+        usage=_fake_usage(),
+    )
+    final_response = MagicMock(
+        stop_reason="end_turn",
+        content=[MagicMock(type="text", text="Here's your faster route.")],
+        usage=_fake_usage(),
+    )
+
+    with patch("app.agents.conversation_agent.OTPClient.plan_route", new_callable=AsyncMock), \
+         patch("app.agents.conversation_agent.get_connection"), \
+         patch("app.agents.conversation_agent.monitoring.list_active_trips", return_value=[trip]), \
+         patch("app.agents.conversation_agent.monitoring.cancel_monitored_trip", return_value=True), \
+         patch("app.agents.conversation_agent.AsyncAnthropic") as mock_anthropic_cls:
+        mock_client = mock_anthropic_cls.return_value
+        mock_client.messages.create = AsyncMock(side_effect=[cancel_response, final_response])
+
+        agent = ConversationAgent()
+        await agent.respond(
+            "I missed my transfer, give me a faster route", conversation_history=[], anonymous_id="anon-1",
+        )
+
+    import json
+    tool_result_message = mock_client.messages.create.call_args_list[1].kwargs["messages"][-1]
+    parsed = json.loads(tool_result_message["content"][0]["content"])
+    assert parsed["original_destination"] == {"name": "Lex/63", "lat": None, "lon": None}
 
 
 def test_tool_descriptions_mention_ferry():
@@ -940,8 +1036,14 @@ async def test_pending_notification_is_prepended_to_unrelated_reply():
             conversation_history=[], anonymous_id="anon-1",
         )
 
-    # Notification first, then the LLM's own text -- order matters.
-    assert reply == "Your F train is delayed.\n\nTake the F train — about 30 minutes."
+    # Notification first (framed, since it's about a different trip --
+    # 2026-12-07 real bug, live-reported: unframed concatenation read as
+    # if the leftover notification were part of, or the start of, the
+    # current answer), then a separator, then the LLM's own text.
+    assert reply == (
+        "A quick note about a different trip, unrelated to what you just asked:\n\n"
+        "Your F train is delayed.\n\n---\n\nTake the F train — about 30 minutes."
+    )
     mock_claim.assert_called_once_with(mock_get_connection.return_value, "anon-1")
 
 
@@ -1144,7 +1246,10 @@ async def test_sequential_respond_calls_only_surface_seeded_notification_once(tm
         first_reply = await agent.respond("anything", conversation_history=[], anonymous_id="anon-real")
         second_reply = await agent.respond("anything else", conversation_history=[], anonymous_id="anon-real")
 
-    assert first_reply == "Your F train is delayed.\n\nSure, here's your answer."
+    assert first_reply == (
+        "A quick note about a different trip, unrelated to what you just asked:\n\n"
+        "Your F train is delayed.\n\n---\n\nSure, here's your answer."
+    )
     assert second_reply == "Sure, here's your answer."
 
 
@@ -1236,6 +1341,17 @@ def test_system_prompt_redirects_unrelated_questions_to_one_line():
     # the instruction and its exact required wording are present.
     assert "I don't understand your question. Please give me your origin and destination." in SYSTEM_PROMPT
     assert "do not engage with it, answer it, or explain that it's off-topic" in SYSTEM_PROMPT
+
+
+def test_system_prompt_tells_model_to_read_original_destination_from_cancel_result():
+    # Real bug, live-reported (2026-12-07): after a hard refresh wiped
+    # conversation_history, the model had no grounded way to know "their
+    # original destination" for a reroute -- nothing in memory, and
+    # cancel_monitored_trip's result didn't supply it either. Can't
+    # unit-test LLM prose compliance itself -- only that the instruction
+    # pointing at the real, now-present field is in the prompt.
+    assert "original_destination" in SYSTEM_PROMPT
+    assert "never guess it from context, always read it from this field" in SYSTEM_PROMPT
 
 
 @pytest.mark.asyncio
@@ -1690,6 +1806,39 @@ async def test_feedback_ask_is_appended_when_a_prompt_is_claimed():
     from app.agents.conversation_agent import FEEDBACK_REQUEST_TEXT
     assert FEEDBACK_REQUEST_TEXT in reply
     assert reply.endswith("Sure, here's your answer.")
+
+
+@pytest.mark.asyncio
+async def test_feedback_ask_is_framed_as_unrelated_to_the_current_answer():
+    # Real bug, live-reported (2026-12-07): a feedback ask for a trip that
+    # just ended was glued directly onto the front of the reply to a
+    # completely unrelated new question ("plan a route to LaGuardia
+    # Terminal C"), with nothing distinguishing the two -- it read as if
+    # the feedback ask were the start of, or part of, the new answer.
+    # Same root cause and same fix as the pending-notification framing
+    # above -- just a different source of prepended text.
+    final_response = MagicMock(
+        stop_reason="end_turn",
+        content=[MagicMock(type="text", text="Here's your fastest route to LaGuardia Terminal C.")],
+        usage=_fake_usage(),
+    )
+    with (
+        patch("app.agents.conversation_agent.OTPClient.plan_route", new_callable=AsyncMock),
+        patch(
+            "app.agents.conversation_agent.feedback.claim_unasked_feedback_prompt",
+            return_value={"id": 1, "trip_id": 5},
+        ),
+        patch("app.agents.conversation_agent.AsyncAnthropic") as mock_anthropic_cls,
+    ):
+        mock_anthropic_cls.return_value.messages.create = AsyncMock(return_value=final_response)
+        agent = ConversationAgent()
+        reply = await agent.respond("plan a route to LaGuardia Terminal C", conversation_history=[], anonymous_id="anon-1")
+
+    from app.agents.conversation_agent import FEEDBACK_REQUEST_TEXT
+    assert reply == (
+        "A quick note about a different trip, unrelated to what you just asked:\n\n"
+        f"{FEEDBACK_REQUEST_TEXT}\n\n---\n\nHere's your fastest route to LaGuardia Terminal C."
+    )
 
 
 @pytest.mark.asyncio
