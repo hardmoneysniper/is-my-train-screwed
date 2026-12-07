@@ -32,6 +32,12 @@ ALL_ZIP_NAMES = [
     "ferry.zip",
     "airtrain.zip",
     "roosevelt_island_tram.zip",
+    # LIRR/MNR (2026-12-07) -- routing-only, same scope precedent as
+    # ferry/AirTrain/the Roosevelt Island Tram: no reliability collector,
+    # but their real stop names and route_ids still need to resolve
+    # through find_stop/RouteIndex like every other mode's do.
+    "lirr.zip",
+    "mnr.zip",
 ]
 
 BUS_ZIP_NAMES = [

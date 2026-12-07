@@ -1,32 +1,50 @@
 import pathlib
 import shutil
 
-from scripts.filter_gtfs_by_route import filter_gtfs_by_route
-from scripts.trim_osm_extract import trim_osm_extract
-
 ROOT = pathlib.Path(__file__).parent.parent
 OTP_CONFIG_DIR = ROOT / "otp_config"
 OTP_DATA_DIR = ROOT / "data" / "otp"
 GTFS_DIR = ROOT / "data" / "gtfs"
 
-# Bus GTFS is filtered down to just the 3 collected corridors (Q70+, M60+,
-# Q102) -- Task 10's real deployment attempt found the full 6-borough bus
-# GTFS makes OTP's graph too large for Railway's 1GB/service RAM cap (OOM,
-# reproduced even with an explicit heap cap). This product only ever
-# collects reliability data for these 3 routes anyway (see
-# backend/collectors/bus_collector.py's CORRIDORS), so routing capability
-# for the other ~300+ MTA bus routes was never actually used. M60+ has no
-# real trips outside bus_manhattan.zip (checked directly against real
-# data, not assumed) -- the other 4 borough files are dropped entirely,
-# not just filtered, since they contribute nothing.
+# Bus GTFS was filtered down to just the collected corridors from Task 10
+# through 2026-12-07 -- that first deployment attempt found the full
+# 6-borough bus GTFS made OTP's graph too large for Railway's then-1GB/
+# service RAM cap. The plan was since upgraded (8GB/service) specifically
+# over that same OOM, but this filtering was never reverted for OTP's own
+# routing graph -- only the Bronx/Staten Island boroughs are still
+# excluded (trim_osm_extract's own street-layer scope, a separate,
+# deliberate decision, not this one).
+#
+# 2026-12-07 real bug, found live: a rider's actual fastest route needed
+# Q58 (serves Fresh Pond Rd/Ridgewood), which doesn't exist ANYWHERE in
+# the graph because it isn't one of the collected corridors -- OTP was
+# structurally incapable of finding it, forced into a real but far
+# worse alternative (a full M-train loop through Brooklyn/Manhattan)
+# that was 2-3x Google's real-world travel time for the same trip.
+# bus.zip/bus_manhattan.zip/bus_queens.zip/bus_brooklyn.zip are now
+# copied through unfiltered, same as subway.zip/ferry.zip always were
+# -- the backend's own StopIndex/RouteIndex (app/gtfs_paths.py) already
+# used these full files all along; only OTP's routing graph was out of
+# sync with them.
 GTFS_FILES = {
     "subway.zip": GTFS_DIR / "subway.zip",
     "ferry.zip": GTFS_DIR / "ferry.zip",
-}
-FILTERED_BUS_FILES = {
-    # output filename: (source zip, [route_ids to keep])
-    "bus_filtered.zip": (GTFS_DIR / "bus.zip", ["Q70+", "Q102"]),
-    "bus_manhattan_filtered.zip": (GTFS_DIR / "bus_manhattan.zip", ["M60+"]),
+    "bus.zip": GTFS_DIR / "bus.zip",
+    "bus_manhattan.zip": GTFS_DIR / "bus_manhattan.zip",
+    "bus_queens.zip": GTFS_DIR / "bus_queens.zip",
+    "bus_brooklyn.zip": GTFS_DIR / "bus_brooklyn.zip",
+    "bus_bronx.zip": GTFS_DIR / "bus_bronx.zip",
+    "bus_staten_island.zip": GTFS_DIR / "bus_staten_island.zip",
+    # LIRR/MNR (2026-12-07, user: "not only bus, public transportation,
+    # including the mta lirr and mnr within nyc boundaries") -- real,
+    # verified feeds from https://www.mta.info/developers (checked live,
+    # not guessed): https://rrgtfsfeeds.s3.amazonaws.com/gtfslirr.zip and
+    # .../gtfsmnr.zip. Added unfiltered, same as every other non-subway/
+    # bus mode this product has added (ferry, AirTrain, Roosevelt Island
+    # Tram) -- routing-only, no reliability collector, matching that
+    # established scope precedent.
+    "lirr.zip": GTFS_DIR / "lirr.zip",
+    "mnr.zip": GTFS_DIR / "mnr.zip",
 }
 
 
@@ -42,14 +60,11 @@ def main():
     for name, src in GTFS_FILES.items():
         shutil.copyfile(src, OTP_DATA_DIR / name)
 
-    for out_name, (src, route_ids) in FILTERED_BUS_FILES.items():
-        if not src.exists():
-            raise SystemExit(
-                f"Missing static GTFS source file: {src}. "
-                f"Run `python scripts/load_static_gtfs.py` first."
-            )
-        filter_gtfs_by_route(src, OTP_DATA_DIR / out_name, route_ids)
-
+    # 2026-12-07 (user: "the entire bus network of nyc should be
+    # included"): build-config.json now points OTP straight at the full
+    # extract, not the Bronx/Staten-Island-trimmed one -- trim_osm_extract
+    # stays in the codebase (still real, tested code) but is no longer
+    # part of this pipeline.
     osm_src = OTP_DATA_DIR / "NewYork.osm.pbf"
     if not osm_src.exists():
         raise SystemExit(
@@ -57,14 +72,6 @@ def main():
             "https://download.bbbike.org/osm/bbbike/NewYork/NewYork.osm.pbf "
             "(~150MB) before running this script."
         )
-    osm_trimmed = OTP_DATA_DIR / "NewYork_trimmed.osm.pbf"
-    if not osm_trimmed.exists():
-        # Excludes Staten Island and most of the Bronx -- see
-        # trim_osm_extract.py's docstring for why and the exact bbox.
-        # Slow (a couple of minutes over the full 152MB extract), so this
-        # only runs once; skip on repeat invocations once the trimmed
-        # file already exists.
-        trim_osm_extract(osm_src, osm_trimmed)
 
     shutil.copyfile(OTP_CONFIG_DIR / "build-config.json", OTP_DATA_DIR / "build-config.json")
     # router-config.json's ${MTA_BUSTIME_API_KEY} is OTP's own env-var

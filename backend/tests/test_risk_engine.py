@@ -1471,3 +1471,94 @@ def test_subway_incoming_to_roosevelt_island_tram_outgoing_gets_schedule_wait(co
     r = results[0]
     assert r.quality == "ok"
     assert r.typical_wait_seconds == 300.0
+
+
+# --- Modes routed but never reliability-collected (LIRR/MNR, 2026-12-07) ---
+# User: "not only bus... including the mta lirr and mnr within nyc
+# boundaries" + "missing rates should be displayed when available (in this
+# case, anything that transfers to these 9 routes)". LIRR/MNR were added to
+# OTP's routing graph for routing only (no reliability collector, same scope
+# precedent as ferry/AirTrain/the Roosevelt Island Tram) -- their OTP mode
+# ("RAIL") has no _MODE_TO_AGENCY entry. A transfer touching one of them
+# must not blank out the OTHER leg's real, available number.
+
+
+def test_mixed_transfer_from_unmapped_mode_still_shows_outgoing_wait_time(conn, route_index):
+    # Outgoing leg is subway, not bus -- deliberately avoids
+    # bus_schedule_periods's real-GTFS-backed hour-to-period mapping,
+    # which isn't what this test is about; the literal hour_bucket
+    # inserted below is what subway buckets are keyed by directly.
+    _insert_bucket(
+        conn, agency="subway", route_id="Q", stop_id="X1", stat_type="headway",
+        histogram=json.dumps({"bin_width_s": 30, "min_s": 0, "counts": [300.0 if i == 10 else 0.0 for i in range(81)]}),
+        n_observations=300,
+    )
+    itinerary = Itinerary(
+        duration_seconds=1800,
+        legs=[
+            Leg(mode="RAIL", route_short_name=None, from_stop_name="Jamaica", to_stop_name="Transfer Stop",
+                from_stop_id="lirr:1", to_stop_id="lirr:2",
+                start_time_ms=_local_ms(2026, 8, 24, 8, 0), end_time_ms=_local_ms(2026, 8, 24, 8, 20)),
+            Leg(mode="SUBWAY", route_short_name="Q", from_stop_name="Transfer Stop", to_stop_name="Union Sq",
+                from_stop_id="mtasbwy:X1", to_stop_id="mtasbwy:X2",
+                start_time_ms=_local_ms(2026, 8, 24, 8, 25), end_time_ms=_local_ms(2026, 8, 24, 8, 40)),
+        ],
+    )
+
+    results = get_risk(itinerary, conn=conn, route_index=route_index)
+
+    assert len(results) == 1
+    r = results[0]
+    assert r.quality == "insufficient"  # incoming leg (LIRR) has no reliability data
+    assert r.p_miss is None
+    assert r.typical_wait_seconds is not None  # the outgoing subway's real data still comes through
+
+
+def test_mixed_transfer_to_unmapped_mode_still_shows_incoming_p_miss(conn, route_index):
+    _insert_bucket(
+        conn, agency="subway", route_id="F", stop_id="Y1", stat_type="delay",
+        histogram=json.dumps({"bin_width_s": 30, "min_s": -600, "counts": [200.0 if i == 20 else 0.0 for i in range(101)]}),
+        n_observations=200,
+    )
+    itinerary = Itinerary(
+        duration_seconds=1800,
+        legs=[
+            Leg(mode="SUBWAY", route_short_name="F", from_stop_name="Roosevelt Island", to_stop_name="Transfer Stop",
+                from_stop_id="mtasbwy:A1", to_stop_id="mtasbwy:Y1",
+                start_time_ms=_local_ms(2026, 8, 24, 8, 0), end_time_ms=_local_ms(2026, 8, 24, 8, 10)),
+            Leg(mode="RAIL", route_short_name=None, from_stop_name="Transfer Stop", to_stop_name="Jamaica",
+                from_stop_id="lirr:2", to_stop_id="lirr:1",
+                start_time_ms=_local_ms(2026, 8, 24, 8, 15), end_time_ms=_local_ms(2026, 8, 24, 8, 35)),
+        ],
+    )
+
+    results = get_risk(itinerary, conn=conn, route_index=route_index)
+
+    assert len(results) == 1
+    r = results[0]
+    assert r.quality == "ok"  # incoming leg (subway F) has real data
+    assert r.p_miss is not None
+    assert r.typical_wait_seconds is None  # the outgoing LIRR leg has no schedule data source
+
+
+def test_transfer_between_two_unmapped_modes_is_fully_insufficient(conn, route_index):
+    # Both sides unusable -- the one case that should still fully degrade.
+    itinerary = Itinerary(
+        duration_seconds=1800,
+        legs=[
+            Leg(mode="RAIL", route_short_name=None, from_stop_name="Jamaica", to_stop_name="Transfer Stop",
+                from_stop_id="lirr:1", to_stop_id="lirr:2",
+                start_time_ms=_local_ms(2026, 8, 24, 8, 0), end_time_ms=_local_ms(2026, 8, 24, 8, 20)),
+            Leg(mode="RAIL", route_short_name=None, from_stop_name="Transfer Stop", to_stop_name="Grand Central",
+                from_stop_id="mnr:2", to_stop_id="mnr:1",
+                start_time_ms=_local_ms(2026, 8, 24, 8, 25), end_time_ms=_local_ms(2026, 8, 24, 8, 45)),
+        ],
+    )
+
+    results = get_risk(itinerary, conn=conn, route_index=route_index)
+
+    assert len(results) == 1
+    r = results[0]
+    assert r.quality == "insufficient"
+    assert r.p_miss is None
+    assert r.typical_wait_seconds is None

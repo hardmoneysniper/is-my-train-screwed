@@ -582,14 +582,24 @@ def _transfer_risk_for_pair(conn: sqlite3.Connection, leg_i: Leg, leg_j: Leg, ro
     stop_id_i = _strip_feed_prefix(leg_i.to_stop_id) if leg_i.to_stop_id else None
     stop_id_j = _strip_feed_prefix(leg_j.from_stop_id) if leg_j.from_stop_id else None
 
-    # route_id is never resolvable for a tram leg (both real tram feeds
-    # give every route an empty route_short_name, which RouteIndex always
-    # treats as ambiguous -- see _AIRTRAIN_FEED_ID's docstring) -- but
-    # nothing downstream for "tram" ever needs a route_id (see
-    # _compute_transfer_risk's tram branch), so it's not required here.
-    missing_core = agency_i is None or agency_j is None or stop_id_i is None or stop_id_j is None
-    missing_route = (agency_i != "tram" and route_id_i is None) or (agency_j != "tram" and route_id_j is None)
-    if missing_core or missing_route:
+    # 2026-12-07 (user: "missing rates should be displayed when
+    # available" -- in context, after routing was opened up to modes
+    # this product never collects reliability data for, e.g. LIRR/MNR,
+    # added for routing only, same scope precedent as ferry/AirTrain/the
+    # Roosevelt Island Tram): a mode on ONE side of a transfer having no
+    # lookup key at all (an unmapped agency, no stop_id, or -- for a
+    # non-tram agency -- no resolvable route_id) must not blank out the
+    # OTHER side's real, available number. Each side is checked
+    # independently; an unusable side is passed through as agency=None,
+    # which _fetch_bucket already treats as a clean "no match" rather
+    # than erroring -- route_id is never resolvable for a tram leg
+    # either (both real tram feeds give every route an empty
+    # route_short_name, which RouteIndex always treats as ambiguous --
+    # see _AIRTRAIN_FEED_ID's docstring), which is why "tram" is exempt
+    # from the route_id check the same way it already was.
+    incoming_unusable = agency_i is None or stop_id_i is None or (agency_i != "tram" and route_id_i is None)
+    outgoing_unusable = agency_j is None or stop_id_j is None or (agency_j != "tram" and route_id_j is None)
+    if incoming_unusable and outgoing_unusable:
         return TransferRisk(
             from_route=from_route,
             to_route=to_route,
@@ -605,7 +615,9 @@ def _transfer_risk_for_pair(conn: sqlite3.Connection, leg_i: Leg, leg_j: Leg, ro
     is_airtrain_incoming = agency_i == "tram" and _feed_id(leg_i.to_stop_id) == _AIRTRAIN_FEED_ID
 
     p_miss, n, window_days, quality, typical_wait_seconds = _compute_transfer_risk(
-        conn, agency_i, route_id_i, stop_id_i, agency_j, route_id_j, stop_id_j,
+        conn,
+        None if incoming_unusable else agency_i, route_id_i, stop_id_i,
+        None if outgoing_unusable else agency_j, route_id_j, stop_id_j,
         day_type, hour_bucket, buffer_seconds, is_airtrain_incoming,
     )
     return TransferRisk(
