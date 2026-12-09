@@ -699,6 +699,18 @@ class ConversationAgent:
 
         response = await self._create(messages)
         last_itineraries: list[Itinerary] = []
+        # 2026-12-09 (live-reproduced AGAIN after giving the model a real
+        # itinerary_text string and telling it to relay it verbatim --
+        # the reply still skipped the route's own steps and jumped
+        # straight to the get_risk/reroute commentary). Confirms the
+        # lesson this file's own candidate_ambiguous/created_trip_this_turn
+        # gates already learned: a prompt instruction alone isn't reliable
+        # enough under this SYSTEM_PROMPT's size, no matter how good the
+        # data behind it is -- this needs the same code-level enforcement,
+        # not a better-worded ask. Tracks the primary itinerary's rendered
+        # text from the most recent successful plan_route call this turn;
+        # checked against the final reply below.
+        last_itinerary_text: str | None = None
 
         # 2026-12-07 (user, "force no skips of steps"): live-reproduced bug
         # -- find_place/find_stop returning an ambiguous (>1 candidate) or
@@ -787,7 +799,9 @@ class ConversationAgent:
                     elif await ensure_otp_awake():
                         itineraries = await self._otp.plan_route(**tool_use.input)
                         last_itineraries = itineraries
-                        content = json.dumps([_itinerary_payload(it) for it in itineraries])
+                        payloads = [_itinerary_payload(it) for it in itineraries]
+                        last_itinerary_text = payloads[0]["itinerary_text"] if payloads else None
+                        content = json.dumps(payloads)
                     else:
                         content = json.dumps({
                             "error": "the routing engine is still starting up, ask the user to try again in a few seconds"
@@ -873,6 +887,18 @@ class ConversationAgent:
                 "I can't give you a reliable percentage for that transfer right now — "
                 "the reliability data isn't there to back it up. Want me to check again?"
             )
+        # Live-reproduced, same session, even after itinerary_text was
+        # introduced specifically to fix this: a reply can still skip the
+        # route's own numbered steps and go straight to the get_risk/
+        # reroute commentary, despite being told to relay itinerary_text
+        # verbatim. Code-level enforcement, not a better prompt -- if a
+        # route was actually planned this turn and its real itinerary_text
+        # isn't verbatim in the reply, prepend it. Checked last, after the
+        # other groundedness checks above, so the real route still leads
+        # even when one of them replaced the rest of the reply outright.
+        if last_itinerary_text and last_itinerary_text not in reply_text:
+            logging.warning("reply omitted this turn's own itinerary_text -- prepending it")
+            reply_text = f"{last_itinerary_text}\n\n{reply_text}"
 
         # Claim happens LAST, only once the reply is guaranteed to be
         # returned -- never at the top of respond(), before the LLM turn(s).

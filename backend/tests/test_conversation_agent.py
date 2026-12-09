@@ -34,6 +34,14 @@ def _fake_itinerary():
     )
 
 
+# _render_itinerary_steps's real output for _fake_itinerary() above -- every
+# respond() call this file mocks a successful plan_route for now has this
+# deterministically prepended to its reply (see the itinerary_text
+# enforcement in conversation_agent.py), so tests asserting an exact final
+# reply need the real prefix, not just the mocked final LLM text.
+_FAKE_ITINERARY_TEXT = "1. Board the **F**.\n2. Arrive at Lex/63."
+
+
 def _tool_use(name, id, input):
     # MagicMock(name=...) is a constructor-only special case (it sets the
     # mock's repr name, not a readable .name attribute) -- assign .name as
@@ -281,7 +289,7 @@ async def test_respond_calls_get_risk_with_real_itinerary_from_plan_route():
         agent = ConversationAgent()
         reply = await agent.respond("How do I get from Roosevelt Island to Lex/63?", conversation_history=[], anonymous_id="anon-1")
 
-    assert reply == "12% chance of missing your transfer."
+    assert reply == f"{_FAKE_ITINERARY_TEXT}\n\n12% chance of missing your transfer."
     mock_get_risk.assert_called_once()
     # Must be the exact Itinerary object plan_route returned, not a
     # re-parsed copy and not anything the LLM supplied in its tool_use input.
@@ -563,6 +571,7 @@ async def test_system_prompt_carries_citation_format_and_get_risk_data_flows_thr
         reply = await agent.respond("plan and check risk", conversation_history=[], anonymous_id="anon-1")
 
     assert reply == (
+        f"{_FAKE_ITINERARY_TEXT}\n\n"
         "There's about a 12%* chance of missing that transfer.\n"
         "*Based on 500 observed patterns in the last 14 days.*"
     )
@@ -654,7 +663,7 @@ async def test_zero_transfer_trip_with_no_deadline_never_calls_create_monitored_
         reply = await agent.respond("How do I get from Roosevelt Island to Lex/63?",
                                      conversation_history=[], anonymous_id="anon-1")
 
-    assert reply == "No transfer needed for this trip."
+    assert reply == f"{_FAKE_ITINERARY_TEXT}\n\nNo transfer needed for this trip."
     mock_create.assert_not_called()
 
 
@@ -704,7 +713,7 @@ async def test_create_monitored_trip_called_with_exact_itinerary_from_plan_route
         reply = await agent.respond("Monitor this trip please.",
                                      conversation_history=[], anonymous_id="anon-1")
 
-    assert reply == "I'm monitoring your trip now."
+    assert reply == f"{_FAKE_ITINERARY_TEXT}\n\nI'm monitoring your trip now."
     mock_create.assert_called_once()
     # Must be the exact Itinerary object plan_route returned, not a
     # re-parsed copy and not anything the LLM supplied in its tool_use input
@@ -759,7 +768,7 @@ async def test_create_monitored_trip_with_deadline_dispatches_without_prior_get_
         reply = await agent.respond("I need to be there by a deadline, monitor it.",
                                      conversation_history=[], anonymous_id="anon-1")
 
-    assert reply == "Monitoring your trip for that deadline."
+    assert reply == f"{_FAKE_ITINERARY_TEXT}\n\nMonitoring your trip for that deadline."
     mock_get_risk.assert_not_called()  # confirms the deadline-alone path doesn't require a risk check first
     mock_create.assert_called_once_with(itinerary, "anon-1", deadline_ts)
     mock_deadline.assert_called_once_with(itinerary, deadline_ts)
@@ -821,7 +830,7 @@ async def test_create_monitored_trip_with_an_already_unreachable_deadline():
         reply = await agent.respond("I need to be there by a deadline, monitor it.",
                                      conversation_history=[], anonymous_id="anon-1")
 
-    assert reply == "You can't make that deadline."
+    assert reply == f"{_FAKE_ITINERARY_TEXT}\n\nYou can't make that deadline."
     tool_result_message = mock_client.messages.create.call_args_list[2].kwargs["messages"][-1]
     tool_result_content = tool_result_message["content"][0]["content"]
     import json
@@ -1226,7 +1235,7 @@ async def test_percentage_claim_matching_a_real_get_risk_value_passes_through():
         agent = ConversationAgent()
         reply = await agent.respond("plan my trip", conversation_history=[], anonymous_id="anon-1")
 
-    assert reply == "There's about a 7%* chance you miss your transfer."
+    assert reply == f"{_FAKE_ITINERARY_TEXT}\n\nThere's about a 7%* chance you miss your transfer."
 
 
 @pytest.mark.asyncio
@@ -1266,7 +1275,93 @@ async def test_percentage_claim_within_rounding_tolerance_of_real_value_passes_t
         agent = ConversationAgent()
         reply = await agent.respond("plan my trip", conversation_history=[], anonymous_id="anon-1")
 
-    assert reply == "There's about a 6.9%* chance you miss your transfer."
+    assert reply == f"{_FAKE_ITINERARY_TEXT}\n\nThere's about a 6.9%* chance you miss your transfer."
+
+
+@pytest.mark.asyncio
+async def test_reply_that_skips_the_routes_own_steps_gets_them_prepended():
+    # Real, live-reported regression (2026-12-09), reproduced AGAIN even
+    # after itinerary_text was introduced and SYSTEM_PROMPT told the model
+    # to relay it verbatim: a real deployed reply jumped straight to the
+    # get_risk/reroute commentary and skipped the route's own numbered
+    # steps entirely. Same lesson as this file's created_trip_this_turn/
+    # cancelled_trip_this_turn checks -- a prompt instruction alone isn't
+    # reliable enough here, so this is enforced in code: whenever a route
+    # was actually planned this turn, its real itinerary_text must appear
+    # verbatim in the reply, or it gets prepended.
+    itinerary = _fake_itinerary()
+    fake_transfer_risk = TransferRisk(
+        from_route="F", to_route="Q", transfer_stop_name="Roosevelt Island",
+        p_miss=0.11, n=500, window_days=14, quality="ok", typical_wait_seconds=1140,
+    )
+    plan_route_response = MagicMock(
+        stop_reason="tool_use",
+        content=[_tool_use("plan_route", "tool_1", {"from_lat": 0, "from_lon": 0, "to_lat": 0, "to_lon": 0})],
+        usage=_fake_usage(),
+    )
+    get_risk_response = MagicMock(
+        stop_reason="tool_use",
+        content=[_tool_use("get_risk", "tool_2", {})],
+        usage=_fake_usage(),
+    )
+    # The model's reply never mentions the route itself at all -- the
+    # exact live-reported failure shape.
+    final_response = MagicMock(
+        stop_reason="end_turn",
+        content=[MagicMock(
+            type="text",
+            text="There's about a 11%* chance of missing that transfer, but your next "
+                 "option typically arrives in 19 minutes -- want a faster route instead?",
+        )],
+        usage=_fake_usage(),
+    )
+    with patch("app.agents.conversation_agent.OTPClient.plan_route", new_callable=AsyncMock) as mock_plan, \
+         patch("app.agents.conversation_agent.risk_engine.get_risk") as mock_get_risk, \
+         patch("app.agents.conversation_agent.AsyncAnthropic") as mock_anthropic_cls:
+        mock_plan.return_value = [itinerary]
+        mock_get_risk.return_value = [fake_transfer_risk]
+        mock_anthropic_cls.return_value.messages.create = AsyncMock(
+            side_effect=[plan_route_response, get_risk_response, final_response]
+        )
+        agent = ConversationAgent()
+        reply = await agent.respond("plan my trip", conversation_history=[], anonymous_id="anon-1")
+
+    assert reply.startswith(_FAKE_ITINERARY_TEXT)
+    assert "11%*" in reply
+    assert "faster route" in reply
+
+
+@pytest.mark.asyncio
+async def test_reply_that_already_includes_the_routes_steps_is_not_duplicated():
+    itinerary = _fake_itinerary()
+    plan_route_response = MagicMock(
+        stop_reason="tool_use",
+        content=[_tool_use("plan_route", "tool_1", {"from_lat": 0, "from_lon": 0, "to_lat": 0, "to_lon": 0})],
+        usage=_fake_usage(),
+    )
+    get_risk_response = MagicMock(
+        stop_reason="tool_use",
+        content=[_tool_use("get_risk", "tool_2", {})],
+        usage=_fake_usage(),
+    )
+    final_response = MagicMock(
+        stop_reason="end_turn",
+        content=[MagicMock(type="text", text=f"{_FAKE_ITINERARY_TEXT}\n\nNo transfer needed.")],
+        usage=_fake_usage(),
+    )
+    with patch("app.agents.conversation_agent.OTPClient.plan_route", new_callable=AsyncMock) as mock_plan, \
+         patch("app.agents.conversation_agent.risk_engine.get_risk") as mock_get_risk, \
+         patch("app.agents.conversation_agent.AsyncAnthropic") as mock_anthropic_cls:
+        mock_plan.return_value = [itinerary]
+        mock_get_risk.return_value = []
+        mock_anthropic_cls.return_value.messages.create = AsyncMock(
+            side_effect=[plan_route_response, get_risk_response, final_response]
+        )
+        agent = ConversationAgent()
+        reply = await agent.respond("plan my trip", conversation_history=[], anonymous_id="anon-1")
+
+    assert reply == f"{_FAKE_ITINERARY_TEXT}\n\nNo transfer needed."
+    assert reply.count("Board the **F**") == 1
 
 
 def test_plain_unstarred_percentage_mention_is_never_flagged():
