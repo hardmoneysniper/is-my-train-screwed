@@ -386,6 +386,35 @@ def _claims_trip_now_cancelled(text: str) -> bool:
     return bool(_TRIP_CANCELLED_CLAIM_RE.search(text))
 
 
+# 2026-12-09 (user: "check for similar llm skips in toolcalling"): the
+# required citation format itself (SYSTEM_PROMPT's "every percentage
+# you state gets a trailing '*' directly on the number") is exactly
+# what makes this checkable -- a cited number always looks like
+# "NN%*" or "NN.N%*", nothing else in a normal reply does.
+_CITED_PERCENTAGE_RE = re.compile(r"(\d+(?:\.\d+)?)%\*")
+# The model doesn't always round p_miss*100 to a whole number the exact
+# way the server would (live-observed stating e.g. "6.9%*" for a raw
+# p_miss of 0.069344) -- a tolerance band, not an exact-float match,
+# distinguishes "the model phrased the real number slightly
+# differently" from "this number traces back to no real entry at all".
+_PERCENTAGE_TOLERANCE = 1.0
+
+
+def _uncited_percentage_claims(text: str, real_percentages: list[float]) -> list[str]:
+    """Every "NN%*"-style match in `text` that doesn't correspond to any
+    real get_risk p_miss value from this turn (within a small rounding
+    tolerance) -- an empty list means every stated percentage is real.
+    Never flags a plain, unstarred number (e.g. mentioned trip duration
+    minutes) -- only the citation format itself, which is the one shape
+    this product's own rules say must always be a real get_risk value."""
+    bad = []
+    for match in _CITED_PERCENTAGE_RE.finditer(text):
+        stated = float(match.group(1))
+        if not any(abs(stated - real) <= _PERCENTAGE_TOLERANCE for real in real_percentages):
+            bad.append(match.group(0))
+    return bad
+
+
 def _itinerary_payload(itinerary: Itinerary) -> dict:
     """plan_route's real result, plus one deterministic addition: each
     WALK leg gets a real walk_summary string (app/walk_narration.py's
@@ -674,6 +703,17 @@ class ConversationAgent:
         # it.
         created_trip_this_turn = False
         cancelled_trip_this_turn = False
+        # 2026-12-09 (user: "check for similar llm skips in toolcalling"):
+        # the same class of bug as the monitoring-claim hallucination
+        # above, applied to this product's single most important hard
+        # rule -- never state a transfer-miss percentage that isn't a
+        # real get_risk result. Tracks every real p_miss value (as a
+        # percentage) get_risk actually returned this turn, from ANY
+        # entry with a non-null p_miss (covers 'ok' and the tram-only
+        # 'scheduled' quality alike -- both are real, citable numbers
+        # per SYSTEM_PROMPT, only 'insufficient' entries are never
+        # citable). The final text is checked against this list below.
+        real_cited_percentages: list[float] = []
 
         while response.stop_reason == "tool_use":
             tool_uses = [b for b in response.content if b.type == "tool_use"]
@@ -706,6 +746,12 @@ class ConversationAgent:
                         })
                 elif tool_use.name == "get_risk":
                     content = self._handle_get_risk(tool_use.input, last_itineraries)
+                    try:
+                        for entry in json.loads(content):
+                            if isinstance(entry, dict) and entry.get("p_miss") is not None:
+                                real_cited_percentages.append(entry["p_miss"] * 100)
+                    except (json.JSONDecodeError, TypeError):
+                        pass  # the "no itinerary available yet" error shape -- nothing to track
                 elif tool_use.name == "find_stop":
                     matches = get_stop_index().find_by_name(tool_use.input["query"])
                     _record_candidates([(m["lat"], m["lon"]) for m in matches])
@@ -771,6 +817,13 @@ class ConversationAgent:
             reply_text = (
                 "Something went wrong cancelling that trip — it may still be active. "
                 "Please ask me to cancel it again."
+            )
+        bad_percentages = _uncited_percentage_claims(reply_text, real_cited_percentages)
+        if bad_percentages:
+            logging.warning(f"uncited percentage claim(s) {bad_percentages} not backed by get_risk this turn")
+            reply_text = (
+                "I can't give you a reliable percentage for that transfer right now — "
+                "the reliability data isn't there to back it up. Want me to check again?"
             )
 
         # Claim happens LAST, only once the reply is guaranteed to be

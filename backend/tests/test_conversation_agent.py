@@ -1118,6 +1118,165 @@ async def test_cancellation_claim_with_no_cancel_call_is_replaced_with_honest_er
     assert "cancelled your trip" not in reply.lower()
 
 
+# --- Groundedness check: never state an uncited transfer-miss percentage --
+# 2026-12-09 (user: "check for similar llm skips in toolcalling"). The
+# model's own citation format (SYSTEM_PROMPT's "every percentage you
+# state gets a trailing '*' directly on the number") is exactly what
+# makes a stated number checkable against get_risk's real p_miss
+# values from this turn -- this is this product's #1 hard rule
+# ("LLM agents never compute numbers... or probabilities"), so a
+# number with no real backing is the single most dangerous instance
+# of this whole bug class.
+
+@pytest.mark.asyncio
+async def test_uncited_percentage_claim_with_no_get_risk_call_is_replaced_with_honest_message():
+    itinerary = _fake_itinerary()
+    plan_route_response = MagicMock(
+        stop_reason="tool_use",
+        content=[_tool_use("plan_route", "tool_1", {"from_lat": 0, "from_lon": 0, "to_lat": 0, "to_lon": 0})],
+        usage=_fake_usage(),
+    )
+    final_response = MagicMock(
+        stop_reason="end_turn",
+        content=[MagicMock(type="text", text="There's about a 45%* chance you miss your transfer.")],
+        usage=_fake_usage(),
+    )
+    with patch("app.agents.conversation_agent.OTPClient.plan_route", new_callable=AsyncMock) as mock_plan, \
+         patch("app.agents.conversation_agent.AsyncAnthropic") as mock_anthropic_cls:
+        mock_plan.return_value = [itinerary]
+        mock_anthropic_cls.return_value.messages.create = AsyncMock(
+            side_effect=[plan_route_response, final_response]
+        )
+        agent = ConversationAgent()
+        reply = await agent.respond("plan my trip", conversation_history=[], anonymous_id="anon-1")
+
+    assert "can't give you a reliable percentage" in reply
+    assert "45%" not in reply
+
+
+@pytest.mark.asyncio
+async def test_uncited_percentage_claim_diverging_from_real_get_risk_value_is_replaced():
+    itinerary = _fake_itinerary()
+    fake_transfer_risk = TransferRisk(
+        from_route="F", to_route="Q", transfer_stop_name="Roosevelt Island",
+        p_miss=0.07, n=500, window_days=14, quality="ok",
+    )
+    plan_route_response = MagicMock(
+        stop_reason="tool_use",
+        content=[_tool_use("plan_route", "tool_1", {"from_lat": 0, "from_lon": 0, "to_lat": 0, "to_lon": 0})],
+        usage=_fake_usage(),
+    )
+    get_risk_response = MagicMock(
+        stop_reason="tool_use",
+        content=[_tool_use("get_risk", "tool_2", {})],
+        usage=_fake_usage(),
+    )
+    # A real get_risk call happened, but the model's final text states a
+    # completely different number than the real one it was given.
+    final_response = MagicMock(
+        stop_reason="end_turn",
+        content=[MagicMock(type="text", text="There's about a 45%* chance you miss your transfer.")],
+        usage=_fake_usage(),
+    )
+    with patch("app.agents.conversation_agent.OTPClient.plan_route", new_callable=AsyncMock) as mock_plan, \
+         patch("app.agents.conversation_agent.risk_engine.get_risk") as mock_get_risk, \
+         patch("app.agents.conversation_agent.AsyncAnthropic") as mock_anthropic_cls:
+        mock_plan.return_value = [itinerary]
+        mock_get_risk.return_value = [fake_transfer_risk]
+        mock_anthropic_cls.return_value.messages.create = AsyncMock(
+            side_effect=[plan_route_response, get_risk_response, final_response]
+        )
+        agent = ConversationAgent()
+        reply = await agent.respond("plan my trip", conversation_history=[], anonymous_id="anon-1")
+
+    assert "can't give you a reliable percentage" in reply
+    assert "45%" not in reply
+
+
+@pytest.mark.asyncio
+async def test_percentage_claim_matching_a_real_get_risk_value_passes_through():
+    itinerary = _fake_itinerary()
+    fake_transfer_risk = TransferRisk(
+        from_route="F", to_route="Q", transfer_stop_name="Roosevelt Island",
+        p_miss=0.07, n=500, window_days=14, quality="ok",
+    )
+    plan_route_response = MagicMock(
+        stop_reason="tool_use",
+        content=[_tool_use("plan_route", "tool_1", {"from_lat": 0, "from_lon": 0, "to_lat": 0, "to_lon": 0})],
+        usage=_fake_usage(),
+    )
+    get_risk_response = MagicMock(
+        stop_reason="tool_use",
+        content=[_tool_use("get_risk", "tool_2", {})],
+        usage=_fake_usage(),
+    )
+    final_response = MagicMock(
+        stop_reason="end_turn",
+        content=[MagicMock(type="text", text="There's about a 7%* chance you miss your transfer.")],
+        usage=_fake_usage(),
+    )
+    with patch("app.agents.conversation_agent.OTPClient.plan_route", new_callable=AsyncMock) as mock_plan, \
+         patch("app.agents.conversation_agent.risk_engine.get_risk") as mock_get_risk, \
+         patch("app.agents.conversation_agent.AsyncAnthropic") as mock_anthropic_cls:
+        mock_plan.return_value = [itinerary]
+        mock_get_risk.return_value = [fake_transfer_risk]
+        mock_anthropic_cls.return_value.messages.create = AsyncMock(
+            side_effect=[plan_route_response, get_risk_response, final_response]
+        )
+        agent = ConversationAgent()
+        reply = await agent.respond("plan my trip", conversation_history=[], anonymous_id="anon-1")
+
+    assert reply == "There's about a 7%* chance you miss your transfer."
+
+
+@pytest.mark.asyncio
+async def test_percentage_claim_within_rounding_tolerance_of_real_value_passes_through():
+    # Live-observed (2026-12-07 session): the model sometimes states the
+    # raw p_miss*100 decimal ("6.9%*") rather than the server's own
+    # round()-to-int convention -- a real, legitimate phrasing
+    # difference, not a fabrication, and must not be flagged.
+    itinerary = _fake_itinerary()
+    fake_transfer_risk = TransferRisk(
+        from_route="F", to_route="Q", transfer_stop_name="Roosevelt Island",
+        p_miss=0.069344, n=500, window_days=14, quality="ok",
+    )
+    plan_route_response = MagicMock(
+        stop_reason="tool_use",
+        content=[_tool_use("plan_route", "tool_1", {"from_lat": 0, "from_lon": 0, "to_lat": 0, "to_lon": 0})],
+        usage=_fake_usage(),
+    )
+    get_risk_response = MagicMock(
+        stop_reason="tool_use",
+        content=[_tool_use("get_risk", "tool_2", {})],
+        usage=_fake_usage(),
+    )
+    final_response = MagicMock(
+        stop_reason="end_turn",
+        content=[MagicMock(type="text", text="There's about a 6.9%* chance you miss your transfer.")],
+        usage=_fake_usage(),
+    )
+    with patch("app.agents.conversation_agent.OTPClient.plan_route", new_callable=AsyncMock) as mock_plan, \
+         patch("app.agents.conversation_agent.risk_engine.get_risk") as mock_get_risk, \
+         patch("app.agents.conversation_agent.AsyncAnthropic") as mock_anthropic_cls:
+        mock_plan.return_value = [itinerary]
+        mock_get_risk.return_value = [fake_transfer_risk]
+        mock_anthropic_cls.return_value.messages.create = AsyncMock(
+            side_effect=[plan_route_response, get_risk_response, final_response]
+        )
+        agent = ConversationAgent()
+        reply = await agent.respond("plan my trip", conversation_history=[], anonymous_id="anon-1")
+
+    assert reply == "There's about a 6.9%* chance you miss your transfer."
+
+
+def test_plain_unstarred_percentage_mention_is_never_flagged():
+    from app.agents.conversation_agent import _uncited_percentage_claims
+    # No trailing "*" -- not the citation format this rule governs, so
+    # it must never be treated as a claim needing backing (e.g. general
+    # knowledge, or any number that isn't a get_risk citation).
+    assert _uncited_percentage_claims("About 95% of trains run on time.", []) == []
+
+
 def test_tool_descriptions_mention_ferry():
     from app.agents.tools import FIND_STOP_TOOL, PLAN_ROUTE_TOOL
     assert "ferry" in PLAN_ROUTE_TOOL["description"].lower()
