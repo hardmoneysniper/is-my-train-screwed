@@ -1456,6 +1456,19 @@ def test_system_prompt_redirects_unrelated_questions_to_one_line():
     assert "do not engage with it, answer it, or explain that it's off-topic" in SYSTEM_PROMPT
 
 
+def test_system_prompt_does_not_treat_a_garbled_place_name_as_off_topic():
+    # Real bug, live-reported (2026-12-08): "i am going to lga from
+    # system2" got the generic off-topic redirect even though it clearly
+    # states a destination (LGA) and an attempted origin -- a real trip
+    # request, just with one unresolvable place name. The off-topic
+    # redirect must never fire just because a NAMED place fails to
+    # resolve; that's find_place's own empty-list path. Can't unit-test
+    # LLM prose compliance itself -- only that the carve-out instruction
+    # is present in the prompt sent to the model.
+    assert "system2" in SYSTEM_PROMPT
+    assert "ALWAYS on-topic, no matter how unresolvable a name" in SYSTEM_PROMPT
+
+
 def test_system_prompt_tells_model_to_read_original_destination_from_cancel_result():
     # Real bug, live-reported (2026-12-07): after a hard refresh wiped
     # conversation_history, the model had no grounded way to know "their
