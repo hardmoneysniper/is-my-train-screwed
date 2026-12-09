@@ -470,6 +470,12 @@ def _render_itinerary_steps(itinerary: Itinerary) -> str:
             summary = condense_walk_steps(leg.steps)
             if summary:
                 lines.append(f"{step_num}. Walk {duration_min} min to {destination}: {summary}")
+            elif summary is None:
+                # Indoor/station pedestrian infrastructure with no
+                # verified dataset behind it (see walk_narration.py's
+                # docstring) -- generic signage guidance instead of
+                # untrustworthy turn-by-turn specifics.
+                lines.append(f"{step_num}. Walk {duration_min} min to {destination} (follow the signs).")
             else:
                 lines.append(f"{step_num}. Walk {duration_min} min to {destination}.")
             step_num += 1

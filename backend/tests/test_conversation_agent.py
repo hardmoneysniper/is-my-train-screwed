@@ -1730,6 +1730,45 @@ def test_render_itinerary_steps_uses_your_destination_for_a_raw_coordinate_endpo
     assert "Whatever OTP happens to call this" not in text
 
 
+def test_render_itinerary_steps_falls_back_to_follow_the_signs_for_unreliable_indoor_steps():
+    # Real, live-reported example (2026-12-09): "Head northeast on path,
+    # then make a U-turn on path, then bear right on Elevator, then
+    # take the elevator on 2, then bear left on path" -- not an LLM
+    # hallucination (this whole render is deterministic, computed once
+    # here, never by the model), but not backed by a verified dataset
+    # either: none of this project's GTFS feeds carry pathways.txt/
+    # levels.txt (checked directly), so an ELEVATOR-direction step like
+    # this only ever comes from OSM's crowd-sourced indoor tagging,
+    # whose own documentation flags connector geometry as a weak point.
+    # Falls back to a generic, honest "follow the signs" instruction
+    # instead of fake-sounding turn-by-turn specifics.
+    from app.agents.conversation_agent import _render_itinerary_steps
+
+    itinerary = Itinerary(
+        duration_seconds=720,
+        legs=[
+            Leg(
+                mode="WALK", from_stop_id="x:1", from_stop_name="74 St-Broadway",
+                to_stop_id=None, to_stop_name="Destination",
+                start_time_ms=0, end_time_ms=720000,
+                steps=[
+                    WalkStep(street_name="path", distance_meters=30, relative_direction="DEPART", absolute_direction="NORTHEAST"),
+                    WalkStep(street_name="path", distance_meters=10, relative_direction="UTURN_RIGHT"),
+                    WalkStep(street_name="Elevator", distance_meters=5, relative_direction="SLIGHTLY_RIGHT"),
+                    WalkStep(street_name=None, distance_meters=5, relative_direction="ELEVATOR", exit="2"),
+                    WalkStep(street_name="path", distance_meters=20, relative_direction="SLIGHTLY_LEFT"),
+                ],
+            ),
+        ],
+    )
+
+    text = _render_itinerary_steps(itinerary)
+
+    assert "follow the signs" in text.lower()
+    assert "Elevator" not in text
+    assert "U-turn" not in text
+
+
 def test_render_itinerary_steps_labels_a_tram_leg_via_shared_tram_label():
     # A tram leg's route_short_name is always empty in the real GTFS
     # feeds (both AirTrain and the Roosevelt Island Tramway) -- the

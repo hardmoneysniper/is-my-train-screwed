@@ -99,7 +99,17 @@ def _leg_narration(leg) -> str | None:
     if leg.mode == "WALK":
         if not leg.steps:
             return None
-        return condense_walk_steps(leg.steps)
+        summary = condense_walk_steps(leg.steps)
+        if summary is None:
+            # Indoor/station pedestrian infrastructure with no verified
+            # dataset behind it (see walk_narration.py's docstring) --
+            # generic signage guidance instead of untrustworthy specifics.
+            # to_stop_id is null exactly when this leg ends at a raw
+            # lat/lon rather than a real GTFS stop (same signal
+            # conversation_agent.py's itinerary_text rendering uses).
+            destination = "your destination" if leg.to_stop_id is None else leg.to_stop_name
+            return f"Follow the signs to {destination}."
+        return summary
     board = f"Board the {leg.route_short_name or '?'}"
     if leg.headsign:
         board += f" toward {leg.headsign}"

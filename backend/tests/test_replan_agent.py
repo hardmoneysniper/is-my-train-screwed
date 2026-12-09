@@ -9,7 +9,7 @@ import pytest
 
 from app import risk_engine
 from app.agents.conversation_agent import CITATION_FOOTER_TEMPLATE
-from app.agents.replan_agent import condense_walk_steps, replan_trip
+from app.agents.replan_agent import replan_trip
 from app.models.monitoring import MonitoredTrip
 from app.models.transit import Itinerary, Leg, WalkStep
 from app.monitoring import create_monitored_trip
@@ -159,53 +159,12 @@ _WORKED_EXAMPLE_COUNTS = [200.0 if i == 20 else (50.0 if i == 21 else 0.0) for i
 _OTHER_COUNTS = [300.0 if i == 15 else 0.0 for i in range(101)]  # p85 = -120.0s
 
 
-# --- condense_walk_steps: deterministic, template-only walk narration ---
-
-
-def test_condense_walk_steps_merges_consecutive_same_direction():
-    steps = [
-        WalkStep(street_name="Main St", distance_meters=50, relative_direction="LEFT"),
-        WalkStep(street_name="Main St", distance_meters=30, relative_direction="LEFT"),
-        WalkStep(street_name="Broadway", distance_meters=100, relative_direction="RIGHT"),
-    ]
-    result = condense_walk_steps(steps)
-    assert result == "Turn left on Main St, then turn right on Broadway."
-
-
-def test_condense_walk_steps_covers_every_real_enum_value():
-    enum_to_expected_phrase = {
-        "CIRCLE_CLOCKWISE": "circle around",
-        "CIRCLE_COUNTERCLOCKWISE": "circle around",
-        "CONTINUE": "continue straight",
-        "DEPART": "head north",
-        "ELEVATOR": "take the elevator",
-        "ENTER_STATION": "enter the station",
-        "EXIT_STATION": "exit the station",
-        "FOLLOW_SIGNS": "follow the signs",
-        "HARD_LEFT": "turn sharply left",
-        "HARD_RIGHT": "turn sharply right",
-        "LEFT": "turn left",
-        "RIGHT": "turn right",
-        "SLIGHTLY_LEFT": "bear left",
-        "SLIGHTLY_RIGHT": "bear right",
-        "UTURN_LEFT": "make a U-turn",
-        "UTURN_RIGHT": "make a U-turn",
-    }
-    for enum_value, phrase in enum_to_expected_phrase.items():
-        step = WalkStep(street_name="Test St", distance_meters=10, relative_direction=enum_value, absolute_direction="NORTH")
-        result = condense_walk_steps([step])
-        assert phrase.lower() in result.lower(), f"{enum_value} -> expected phrase fragment {phrase!r} in {result!r}"
-
-
-def test_condense_walk_steps_handles_null_street_name():
-    steps = [WalkStep(street_name=None, distance_meters=20, relative_direction="CONTINUE")]
-    result = condense_walk_steps(steps)
-    assert "continue straight" in result.lower()
-    assert "None" not in result
-
-
-def test_condense_walk_steps_empty_list_returns_empty_string():
-    assert condense_walk_steps([]) == ""
+# condense_walk_steps itself is tested exhaustively in
+# tests/test_walk_narration.py (its real home, since 2026-12-09 -- see
+# that module's own docstring) -- no need to duplicate that coverage
+# here now that it's no longer defined inline in replan_agent.py.
+# _leg_narration's own "follow the signs" fallback (when
+# condense_walk_steps returns None) is covered below.
 
 
 # --- destination resolution: true to_lat/to_lon vs. StopIndex fallback --
@@ -283,6 +242,30 @@ def test_build_notification_includes_condensed_walk_directions():
     text = _build_notification(itinerary, [], None)
 
     assert "turn left on main st" in text.lower()
+
+
+def test_build_notification_falls_back_to_follow_the_signs_for_unreliable_indoor_steps():
+    # Real, live-reported example (2026-12-09): a WALK leg routed
+    # entirely through indoor/station infrastructure with no verified
+    # dataset behind it (see walk_narration.py's docstring) must not
+    # narrate fake-sounding turn-by-turn in a re-plan notification
+    # either -- same fix as the live chat path, same shared function.
+    from app.agents.replan_agent import _build_notification
+
+    itinerary = Itinerary(duration_seconds=900, legs=[
+        _subway_leg("Q", "A2", "A3", "Transfer Stop", "Lex/63", _local_ms(2026, 9, 1, 8), _local_ms(2026, 9, 1, 8, 10)),
+        Leg(
+            mode="WALK", from_stop_id="A3", from_stop_name="Lex/63",
+            to_stop_id="A4", to_stop_name="2 West Loop Rd",
+            start_time_ms=_local_ms(2026, 9, 1, 8, 10), end_time_ms=_local_ms(2026, 9, 1, 8, 15),
+            steps=[WalkStep(street_name="Elevator", distance_meters=5, relative_direction="LEFT")],
+        ),
+    ])
+
+    text = _build_notification(itinerary, [], None)
+
+    assert "Follow the signs to 2 West Loop Rd." in text
+    assert "Elevator" not in text
 
 
 def test_build_notification_includes_board_instructions_per_transit_leg():
