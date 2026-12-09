@@ -47,7 +47,18 @@ class RouteIndex:
                         routes.append(
                             {
                                 "route_id": row["route_id"],
-                                "route_short_name": row["route_short_name"],
+                                # 2026-12-08 real crash, found live: LIRR's
+                                # real routes.txt has no route_short_name
+                                # column at all (only route_long_name) --
+                                # plain row["route_short_name"] raised
+                                # KeyError, not just an empty string, the
+                                # moment LIRR was added. .get() treats a
+                                # missing column the same as an existing-
+                                # but-empty one, matching this class's own
+                                # established handling for a tram feed's
+                                # genuinely empty route_short_name values
+                                # (see _AIRTRAIN_FEED_ID's docstring).
+                                "route_short_name": row.get("route_short_name") or "",
                             }
                         )
         return cls(routes)
