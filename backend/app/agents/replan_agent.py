@@ -48,61 +48,13 @@ from app import deadline, risk_engine
 from app.agents.conversation_agent import CITATION_FOOTER_TEMPLATE
 from app.config import settings
 from app.models.monitoring import MonitoredTrip
-from app.models.transit import Itinerary, WalkStep
+from app.models.transit import Itinerary
 from app.otp_lifecycle import ensure_otp_awake
 from app.risk_engine import LOCAL_TZ
 from app.routing.nearest_stop import get_stop_index
 from app.routing.otp_client import OTPClient
+from app.walk_narration import condense_walk_steps
 from db import get_connection
-
-_DIRECTION_PHRASES = {
-    "CIRCLE_CLOCKWISE": "circle around",
-    "CIRCLE_COUNTERCLOCKWISE": "circle around",
-    "CONTINUE": "continue straight",
-    "ELEVATOR": "take the elevator",
-    "ENTER_STATION": "enter the station",
-    "EXIT_STATION": "exit the station",
-    "FOLLOW_SIGNS": "follow the signs",
-    "HARD_LEFT": "turn sharply left",
-    "HARD_RIGHT": "turn sharply right",
-    "LEFT": "turn left",
-    "RIGHT": "turn right",
-    "SLIGHTLY_LEFT": "bear left",
-    "SLIGHTLY_RIGHT": "bear right",
-    "UTURN_LEFT": "make a U-turn",
-    "UTURN_RIGHT": "make a U-turn",
-}
-
-
-def _phrase_for_step(step: WalkStep) -> str:
-    if step.relative_direction == "DEPART":
-        direction = (step.absolute_direction or "").lower() or "the route"
-        phrase = f"head {direction}"
-    else:
-        phrase = _DIRECTION_PHRASES.get(step.relative_direction or "", "continue")
-    if step.street_name:
-        return f"{phrase} on {step.street_name}"
-    return phrase
-
-
-def condense_walk_steps(steps: list[WalkStep]) -> str:
-    """Deterministic, template-only walk-step condenser for the Re-plan
-    Agent's notification text -- the Re-plan Agent is template-first by
-    design (spec §9.1's cost envelope), so this is a lookup table over
-    OTP's real confirmed-live enum values, not LLM narration (contrast
-    Task 2's Conversation Agent path, which DOES use LLM prose since the
-    primary chat path already does that for every other leg detail)."""
-    if not steps:
-        return ""
-    merged: list[str] = []
-    prev_direction = None
-    for step in steps:
-        if step.relative_direction == prev_direction and merged:
-            continue  # consecutive same-direction steps collapse into the first phrase
-        merged.append(_phrase_for_step(step))
-        prev_direction = step.relative_direction
-    sentence = ", then ".join(merged)
-    return sentence[0].upper() + sentence[1:] + "."
 
 
 def _route_signature(itinerary: Itinerary) -> tuple:

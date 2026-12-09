@@ -1406,6 +1406,46 @@ async def test_plan_route_tool_result_carries_real_headsign_and_steps(monkeypatc
     assert "96 St" in tool_result_content
 
 
+def test_plan_route_tool_result_includes_a_real_walk_summary_per_walk_leg():
+    # Real, live-reported regression (2026-12-09): asking the model to
+    # condense a WALK leg's raw steps into natural language itself, on
+    # every turn, degraded to generic "walk to your destination" phrasing
+    # as SYSTEM_PROMPT grew across this session's many fixes -- OTP's own
+    # steps data stayed intact the whole time (confirmed live), only the
+    # narration degraded. Fix: condense once, deterministically, server-
+    # side (app/walk_narration.py's condense_walk_steps, the same
+    # function the Re-plan Agent's notifications already use) and give
+    # the model a real walk_summary string instead of raw steps to
+    # recompute from. This tests the data reaching the model is real and
+    # present -- same honesty caveat as every other prompt-driven test in
+    # this codebase; can't unit-test the model's own prose compliance.
+    from app.agents.conversation_agent import _itinerary_payload
+
+    itinerary = Itinerary(
+        duration_seconds=900,
+        legs=[
+            Leg(
+                mode="WALK", from_stop_name="Origin", to_stop_name="Fresh Pond Rd",
+                start_time_ms=0, end_time_ms=300000,
+                steps=[
+                    WalkStep(street_name="sidewalk", distance_meters=12.8, relative_direction="DEPART", absolute_direction="EAST"),
+                    WalkStep(street_name="Fresh Pond Road", distance_meters=78.8, relative_direction="LEFT", absolute_direction="NORTH"),
+                ],
+            ),
+            Leg(mode="BUS", route_short_name="Q58", from_stop_name="Fresh Pond Rd", to_stop_name="Corona Av",
+                start_time_ms=300000, end_time_ms=900000, headsign="Flushing"),
+        ],
+    )
+
+    payload = _itinerary_payload(itinerary)
+
+    walk_leg = payload["legs"][0]
+    assert "Fresh Pond Road" in walk_leg["walk_summary"]
+    assert "turn left" in walk_leg["walk_summary"].lower()
+    # The non-walk leg is untouched -- no walk_summary key added to it.
+    assert "walk_summary" not in payload["legs"][1]
+
+
 # --- Task 3: user_location plumbing -----------------------------------------
 
 

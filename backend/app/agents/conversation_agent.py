@@ -25,6 +25,7 @@ from app.geocode import geocode_address
 from app.otp_lifecycle import ensure_otp_awake
 from app.models.monitoring import MonitoredTrip
 from app.models.transit import Itinerary
+from app.walk_narration import condense_walk_steps
 from app import deadline, feedback, monitoring, risk_engine
 from db import claim_pending_notifications, get_connection
 import cost_guard
@@ -187,11 +188,13 @@ SYSTEM_PROMPT = (
     "narration for a transfer (percentage, wait time, reroute offer) stays "
     "prose, on its own line(s) after the numbered steps, not folded into a "
     "step.\n\n"
-    "Walking directions: when a step is a WALK leg, condense its own steps "
-    "into one natural clause using the real street names, distances, and "
-    "turns it contains — don't mechanically recite every street-level step, "
-    "and don't invent a street name it didn't give you (a generic value "
-    "like 'sidewalk' stays generic, e.g. 'continue along the sidewalk'). At "
+    "Walking directions: a WALK leg already comes with a real "
+    "walk_summary string (deterministically condensed from its steps, "
+    "the same real street names/distances/turns OTP gave it) — relay "
+    "walk_summary verbatim as that step's walking instruction, never "
+    "recompute your own condensed version from steps, and never shorten "
+    "it to something generic like 'walk to your destination' when "
+    "walk_summary has real street-level detail. At "
     "every boarding and every transfer step, state 'board the {route} "
     "toward **{headsign}**' using the real headsign text, with the headsign "
     "in bold markdown — this applies to every boarding, not only where "
@@ -381,6 +384,27 @@ def _claims_trip_now_monitored(text: str) -> bool:
 
 def _claims_trip_now_cancelled(text: str) -> bool:
     return bool(_TRIP_CANCELLED_CLAIM_RE.search(text))
+
+
+def _itinerary_payload(itinerary: Itinerary) -> dict:
+    """plan_route's real result, plus one deterministic addition: each
+    WALK leg gets a real walk_summary string (app/walk_narration.py's
+    condense_walk_steps, the exact same function the Re-plan Agent's
+    notifications already use). Real, live-reported regression
+    (2026-12-09): asking the model to condense a WALK leg's raw `steps`
+    into natural language itself, on every turn, degraded to generic
+    "walk X min to Y" phrasing as SYSTEM_PROMPT grew across this
+    session's fixes -- a classic instruction-dilution failure, not a
+    data bug (OTP's own steps data stayed intact the whole time).
+    Condensing steps into a sentence is itself a computation, not
+    narration of a result, so it's done once, here, deterministically
+    -- the model's only remaining job for a WALK leg is to relay
+    walk_summary verbatim."""
+    data = itinerary.model_dump()
+    for leg_dict, leg in zip(data["legs"], itinerary.legs):
+        if leg.mode == "WALK":
+            leg_dict["walk_summary"] = condense_walk_steps(leg.steps)
+    return data
 
 
 def _trip_summary(trip: MonitoredTrip) -> dict:
@@ -675,7 +699,7 @@ class ConversationAgent:
                     elif await ensure_otp_awake():
                         itineraries = await self._otp.plan_route(**tool_use.input)
                         last_itineraries = itineraries
-                        content = json.dumps([it.model_dump() for it in itineraries])
+                        content = json.dumps([_itinerary_payload(it) for it in itineraries])
                     else:
                         content = json.dumps({
                             "error": "the routing engine is still starting up, ask the user to try again in a few seconds"
