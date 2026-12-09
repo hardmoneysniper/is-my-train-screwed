@@ -447,7 +447,12 @@ def _render_itinerary_steps(itinerary: Itinerary) -> str:
     step_num = 1
     legs = itinerary.legs
     for idx, leg in enumerate(legs):
-        destination = "your destination" if leg.to_stop_name == "Destination" else leg.to_stop_name
+        # to_stop_id is null exactly when OTP didn't snap this leg's
+        # endpoint to a real GTFS stop -- i.e. a raw lat/lon (an address/
+        # landmark resolved via find_address/find_place, or the rider's
+        # device location), never a guess based on OTP's display text for
+        # that case (which isn't a stable contract to depend on).
+        destination = "your destination" if leg.to_stop_id is None else leg.to_stop_name
         if leg.mode == "WALK":
             duration_min = max(1, round((leg.end_time_ms - leg.start_time_ms) / 1000 / 60))
             summary = condense_walk_steps(leg.steps)

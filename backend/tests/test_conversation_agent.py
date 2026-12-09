@@ -1591,8 +1591,9 @@ def test_plan_route_tool_result_includes_a_real_rendered_itinerary_text():
                     WalkStep(street_name="Fresh Pond Road", distance_meters=78.8, relative_direction="LEFT", absolute_direction="NORTH"),
                 ],
             ),
-            Leg(mode="BUS", route_short_name="Q58", from_stop_name="Fresh Pond Rd", to_stop_name="Corona Av",
-                start_time_ms=300000, end_time_ms=900000, headsign="Flushing"),
+            Leg(mode="BUS", route_short_name="Q58", from_stop_id="MTA_NYCT_Bus_Queens:450150",
+                from_stop_name="Fresh Pond Rd", to_stop_id="MTA_NYCT_Bus_Queens:450200",
+                to_stop_name="Corona Av", start_time_ms=300000, end_time_ms=900000, headsign="Flushing"),
         ],
     )
 
@@ -1605,6 +1606,59 @@ def test_plan_route_tool_result_includes_a_real_rendered_itinerary_text():
     assert "**Flushing**" in text
     # The arrival step names the real final stop, not a placeholder.
     assert "Arrive at Corona Av" in text
+
+
+def test_render_itinerary_steps_uses_your_destination_for_a_raw_coordinate_endpoint():
+    # Resilience fix: don't guess at OTP's exact placeholder display text
+    # for an endpoint that isn't a real GTFS stop (e.g. a street address
+    # resolved via find_address/find_place, or the rider's own device
+    # location) -- key off to_stop_id being null, the real, guaranteed
+    # signal the Leg model itself already carries for this, rather than
+    # a fragile string match on whatever OTP happens to name it.
+    from app.agents.conversation_agent import _render_itinerary_steps
+
+    itinerary = Itinerary(
+        duration_seconds=400,
+        legs=[
+            Leg(
+                mode="WALK", from_stop_id="MTA_NYCT_Subway:D17N", from_stop_name="34 St-Herald Sq",
+                to_stop_id=None, to_stop_name="Whatever OTP happens to call this",
+                start_time_ms=0, end_time_ms=240000,
+                steps=[WalkStep(street_name="7th Ave", distance_meters=50, relative_direction="LEFT")],
+            ),
+        ],
+    )
+
+    text = _render_itinerary_steps(itinerary)
+
+    assert "your destination" in text
+    assert "Whatever OTP happens to call this" not in text
+
+
+def test_render_itinerary_steps_labels_a_tram_leg_via_shared_tram_label():
+    # A tram leg's route_short_name is always empty in the real GTFS
+    # feeds (both AirTrain and the Roosevelt Island Tramway) -- the
+    # board step must fall back to the same real feedId-based label
+    # get_risk's own transfer-matching already uses (risk_engine.
+    # tram_label), not a generic "TRAM" mode string.
+    from app.agents.conversation_agent import _render_itinerary_steps
+
+    itinerary = Itinerary(
+        duration_seconds=300,
+        legs=[
+            Leg(
+                mode="TRAM", route_short_name=None,
+                from_stop_id="JFKAirtrain:S09", from_stop_name="Federal Circle",
+                to_stop_id="JFKAirtrain:S01", to_stop_name="Terminal 4",
+                start_time_ms=0, end_time_ms=300000, headsign="Terminal 4",
+            ),
+        ],
+    )
+
+    text = _render_itinerary_steps(itinerary)
+
+    assert "**AirTrain**" in text
+    assert "Arrive at Terminal 4" in text
 
 
 # --- Task 3: user_location plumbing -----------------------------------------
