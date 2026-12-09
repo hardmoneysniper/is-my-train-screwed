@@ -1756,6 +1756,59 @@ def test_render_itinerary_steps_labels_a_tram_leg_via_shared_tram_label():
     assert "Arrive at Terminal 4" in text
 
 
+@pytest.mark.asyncio
+async def test_only_the_primary_itinerary_gets_a_rendered_itinerary_text():
+    # Real, live-reported regression (2026-12-09): once every itinerary
+    # in plan_route's result got its own ready-to-narrate itinerary_text,
+    # a reply narrated ALL of them in full ("Route 1"/"Route 2"/"Route
+    # 3", each with its own repeated risk citation and reroute offer)
+    # instead of the one primary option -- information overload, and a
+    # real violation of the "keep answers to 1-3 sentences" guidance.
+    # Fix: only itinerary_index 0 gets the pre-rendered text; the others
+    # stay real (get_risk/create_monitored_trip can still target them if
+    # the rider asks about a specific alternative) but aren't an
+    # instant copy-paste to narrate in full. This tests the tool-result
+    # data itself, not the model's prose choice -- same honesty caveat
+    # as every other prompt-driven test in this file.
+    itinerary_a = _fake_itinerary()
+    itinerary_b = Itinerary(
+        duration_seconds=2400,
+        legs=[
+            Leg(mode="BUS", route_short_name="Q102", from_stop_name="Roosevelt Island",
+                to_stop_name="Jackson Hts", from_stop_id="x:1", to_stop_id="x:2",
+                start_time_ms=0, end_time_ms=2400000, headsign="Jackson Heights"),
+        ],
+    )
+    plan_route_response = MagicMock(
+        stop_reason="tool_use",
+        content=[_tool_use("plan_route", "tool_1", {"from_lat": 0, "from_lon": 0, "to_lat": 0, "to_lon": 0})],
+        usage=_fake_usage(),
+    )
+    final_response = MagicMock(
+        stop_reason="end_turn",
+        content=[MagicMock(type="text", text="placeholder")],
+        usage=_fake_usage(),
+    )
+    with patch("app.agents.conversation_agent.OTPClient.plan_route", new_callable=AsyncMock) as mock_plan, \
+         patch("app.agents.conversation_agent.AsyncAnthropic") as mock_anthropic_cls:
+        mock_plan.return_value = [itinerary_a, itinerary_b]
+        mock_client = mock_anthropic_cls.return_value
+        mock_client.messages.create = AsyncMock(side_effect=[plan_route_response, final_response])
+
+        agent = ConversationAgent()
+        await agent.respond("plan my trip", conversation_history=[], anonymous_id="anon-1")
+
+    tool_result_message = mock_client.messages.create.call_args_list[1].kwargs["messages"][-1]
+    tool_result_content = tool_result_message["content"][0]["content"]
+    import json
+    payloads = json.loads(tool_result_content)
+    assert "itinerary_text" in payloads[0]
+    assert "itinerary_text" not in payloads[1]
+    # The alternative's real legs are still there for a later targeted
+    # get_risk/create_monitored_trip call -- just not pre-formatted.
+    assert payloads[1]["legs"][0]["route_short_name"] == "Q102"
+
+
 # --- Task 3: user_location plumbing -----------------------------------------
 
 

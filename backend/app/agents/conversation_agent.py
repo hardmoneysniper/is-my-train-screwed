@@ -200,6 +200,18 @@ SYSTEM_PROMPT = (
     "risk/wait narration for a transfer (percentage, wait time, reroute "
     "offer) is prose that comes AFTER itinerary_text, on its own line(s) "
     "— never folded into one of its steps, and never placed before it.\n\n"
+    "One route per reply: plan_route's result is a LIST of real ranked "
+    "options, but narrate only itinerary_index 0 (the fastest) to the "
+    "rider by default — present its itinerary_text, its get_risk "
+    "narration, and (at most once) the faster-route offer, then stop. "
+    "The other entries in the list exist only so a later tool call can "
+    "check or monitor a different one if the rider asks for that "
+    "specifically (e.g. \"what about a route without a transfer\") — "
+    "never narrate more than one itinerary in full in the same reply "
+    "unprompted, and never ask the faster-route question more than once "
+    "per reply. Showing every option at once with its own repeated risk "
+    "citation and reroute offer is information overload, not "
+    "thoroughness, and breaks the 1-3 sentence guidance above.\n\n"
     "Citation format: every percentage you state gets a trailing '*' "
     "directly on the number, e.g. '30%*' — not '30%', not '*30%'. If (and "
     "only if) your answer cites at least one get_risk entry with "
@@ -799,7 +811,26 @@ class ConversationAgent:
                     elif await ensure_otp_awake():
                         itineraries = await self._otp.plan_route(**tool_use.input)
                         last_itineraries = itineraries
-                        payloads = [_itinerary_payload(it) for it in itineraries]
+                        # Real, live-reported regression (2026-12-09): once
+                        # every itinerary in the list got its own real,
+                        # pre-formatted itinerary_text, a reply narrated
+                        # ALL of them in full ("Route 1"/"Route 2"/"Route
+                        # 3", each with its own repeated risk/reroute
+                        # prose) instead of the one primary option --
+                        # violating "Keep answers to 1-3 sentences" and
+                        # confusing the rider with several simultaneous
+                        # reroute offers. itinerary_index > 0 stays real,
+                        # genuine infrastructure (get_risk/
+                        # create_monitored_trip can still check or monitor
+                        # an alternative if the rider asks) -- only the
+                        # pre-rendered, instantly-narratable text is
+                        # reserved for the primary (index 0) option, so
+                        # narrating an alternative in full still takes real
+                        # effort rather than being as easy as a copy-paste.
+                        payloads = [
+                            _itinerary_payload(it) if idx == 0 else it.model_dump()
+                            for idx, it in enumerate(itineraries)
+                        ]
                         last_itinerary_text = payloads[0]["itinerary_text"] if payloads else None
                         content = json.dumps(payloads)
                     else:
