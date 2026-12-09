@@ -1263,14 +1263,14 @@ def test_feed_id_returns_none_for_none():
     assert risk_engine._feed_id(None) is None
 
 
-def test_tram_label_distinguishes_airtrain_from_roosevelt_island_tram():
-    assert risk_engine._tram_label("JFKAirtrain:160559") == "AirTrain"
-    assert risk_engine._tram_label("RIOCTram:2436149") == "Roosevelt Island Tram"
+def testtram_label_distinguishes_airtrain_from_roosevelt_island_tram():
+    assert risk_engine.tram_label("JFKAirtrain:160559") == "AirTrain"
+    assert risk_engine.tram_label("RIOCTram:2436149") == "Roosevelt Island Tram"
 
 
-def test_tram_label_falls_back_to_generic_tram_for_an_unrecognized_feed():
-    assert risk_engine._tram_label("SomeOtherFeed:1") == "Tram"
-    assert risk_engine._tram_label(None) == "Tram"
+def testtram_label_falls_back_to_generic_tram_for_an_unrecognized_feed():
+    assert risk_engine.tram_label("SomeOtherFeed:1") == "Tram"
+    assert risk_engine.tram_label(None) == "Tram"
 
 
 def test_subway_incoming_to_airtrain_outgoing_combines_real_subway_data_with_schedule_wait(

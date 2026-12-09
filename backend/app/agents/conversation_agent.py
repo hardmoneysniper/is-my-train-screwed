@@ -174,32 +174,32 @@ SYSTEM_PROMPT = (
     "calling plan_route — 'leave the other as already confirmed' means "
     "don't make the user answer for it again, never means reuse a "
     "remembered number for it.\n\n"
-    "Formatting each route: present an itinerary's legs as a numbered list, "
-    "one indented line per step (walk / board / transfer / arrive), e.g.:\n"
-    "1. Walk 8 min to Roosevelt Island.\n"
+    "Formatting each route: plan_route's result already comes with a real "
+    "itinerary_text string — a complete, deterministically-rendered "
+    "numbered list of every step (walk / board / arrive), using the real "
+    "street names, durations, route names, and headsigns (bolded) OTP gave "
+    "it, e.g.:\n"
+    "1. Walk 8 min to Roosevelt Island: Head east on sidewalk, then turn "
+    "left on Main St.\n"
     "2. Board the **M** toward **Forest Hills-71 Av**.\n"
-    "3. Get off at Jackson Hts-Roosevelt Av, walk 4 min to the bus stop.\n"
+    "3. Walk 4 min to 74 St/Roosevelt Av Station: ...\n"
     "4. Board the **Q70-SBS** toward **LAGUARDIA LINK FARE FREE TERMINALS "
     "B-C**.\n"
     "5. Arrive at LaGuardia/Terminal B.\n"
-    "Never collapse this into one flowing paragraph sentence — each distinct "
-    "action (a walk, a boarding, a transfer, the arrival) is its own "
-    "numbered line, not clauses joined with commas/'then'. The risk/wait "
-    "narration for a transfer (percentage, wait time, reroute offer) stays "
-    "prose, on its own line(s) after the numbered steps, not folded into a "
-    "step.\n\n"
-    "Walking directions: a WALK leg already comes with a real "
-    "walk_summary string (deterministically condensed from its steps, "
-    "the same real street names/distances/turns OTP gave it) — relay "
-    "walk_summary verbatim as that step's walking instruction, never "
-    "recompute your own condensed version from steps, and never shorten "
-    "it to something generic like 'walk to your destination' when "
-    "walk_summary has real street-level detail. At "
-    "every boarding and every transfer step, state 'board the {route} "
-    "toward **{headsign}**' using the real headsign text, with the headsign "
-    "in bold markdown — this applies to every boarding, not only where "
-    "get_risk has a citable number, since it's navigation guidance, not a "
-    "risk statement.\n\n"
+    "Relay itinerary_text VERBATIM, exactly as given, as the route's "
+    "numbered steps — never recompute, reformat, shorten, or re-derive it "
+    "yourself from the raw legs/steps data, and never skip or omit it: "
+    "every reply that narrates a route (an initial plan, a reroute, a "
+    "mid-trip destination change) shows itinerary_text in full before "
+    "anything else. Real, live-reported regression (2026-12-09): under a "
+    "large system prompt, a reply narrated only the get_risk/reroute "
+    "commentary and skipped the route's own steps entirely, even on the "
+    "very first turn after a plan_route call — itinerary_text exists "
+    "specifically so the route itself never depends on remembering a "
+    "formatting instruction; the only remaining job is to relay it. The "
+    "risk/wait narration for a transfer (percentage, wait time, reroute "
+    "offer) is prose that comes AFTER itinerary_text, on its own line(s) "
+    "— never folded into one of its steps, and never placed before it.\n\n"
     "Citation format: every percentage you state gets a trailing '*' "
     "directly on the number, e.g. '30%*' — not '30%', not '*30%'. If (and "
     "only if) your answer cites at least one get_risk entry with "
@@ -415,24 +415,67 @@ def _uncited_percentage_claims(text: str, real_percentages: list[float]) -> list
     return bad
 
 
-def _itinerary_payload(itinerary: Itinerary) -> dict:
-    """plan_route's real result, plus one deterministic addition: each
-    WALK leg gets a real walk_summary string (app/walk_narration.py's
-    condense_walk_steps, the exact same function the Re-plan Agent's
-    notifications already use). Real, live-reported regression
-    (2026-12-09): asking the model to condense a WALK leg's raw `steps`
-    into natural language itself, on every turn, degraded to generic
-    "walk X min to Y" phrasing as SYSTEM_PROMPT grew across this
-    session's fixes -- a classic instruction-dilution failure, not a
-    data bug (OTP's own steps data stayed intact the whole time).
-    Condensing steps into a sentence is itself a computation, not
-    narration of a result, so it's done once, here, deterministically
-    -- the model's only remaining job for a WALK leg is to relay
-    walk_summary verbatim."""
-    data = itinerary.model_dump()
-    for leg_dict, leg in zip(data["legs"], itinerary.legs):
+def _route_label(leg) -> str:
+    """A leg's real route label for narration -- route_short_name when
+    present, or (for a TRAM leg, whose real GTFS feeds give every route
+    an empty short_name) the same real feedId-based stand-in
+    risk_engine.tram_label already gives get_risk's own transfer-
+    matching, so the two stay consistent rather than drifting apart."""
+    if leg.route_short_name:
+        return leg.route_short_name
+    if leg.mode == "TRAM":
+        return risk_engine.tram_label(leg.to_stop_id or leg.from_stop_id)
+    return leg.mode
+
+
+def _render_itinerary_steps(itinerary: Itinerary) -> str:
+    """Deterministic numbered-list rendering of an itinerary's legs --
+    the exact "Formatting each route" structure SYSTEM_PROMPT asks for
+    (one numbered line per walk/board/arrive step, headsigns bolded),
+    computed once here instead of asked of the model fresh every turn.
+
+    Real, live-reported regression (2026-12-09): under this session's
+    now-much-larger SYSTEM_PROMPT, a live reply narrated only the
+    get_risk/reroute commentary and skipped the route's own steps
+    entirely, even though plan_route's real legs were right there in
+    its own tool result -- the same instruction-dilution failure as the
+    walk-narration bug below, one level up (the whole itinerary's
+    formatting, not just a single WALK leg's). Same fix: render it
+    once, deterministically, and the model's only remaining job is to
+    relay it verbatim."""
+    lines: list[str] = []
+    step_num = 1
+    legs = itinerary.legs
+    for idx, leg in enumerate(legs):
+        destination = "your destination" if leg.to_stop_name == "Destination" else leg.to_stop_name
         if leg.mode == "WALK":
-            leg_dict["walk_summary"] = condense_walk_steps(leg.steps)
+            duration_min = max(1, round((leg.end_time_ms - leg.start_time_ms) / 1000 / 60))
+            summary = condense_walk_steps(leg.steps)
+            if summary:
+                lines.append(f"{step_num}. Walk {duration_min} min to {destination}: {summary}")
+            else:
+                lines.append(f"{step_num}. Walk {duration_min} min to {destination}.")
+            step_num += 1
+        else:
+            route = _route_label(leg)
+            if leg.headsign:
+                lines.append(f"{step_num}. Board the **{route}** toward **{leg.headsign}**.")
+            else:
+                lines.append(f"{step_num}. Board the **{route}**.")
+            step_num += 1
+            if idx == len(legs) - 1:
+                lines.append(f"{step_num}. Arrive at {destination}.")
+                step_num += 1
+    return "\n".join(lines)
+
+
+def _itinerary_payload(itinerary: Itinerary) -> dict:
+    """plan_route's real result, plus one deterministic addition:
+    itinerary_text, a complete, real numbered-step rendering of the
+    whole route (see _render_itinerary_steps) -- the model's only job
+    for presenting the route itself is to relay it verbatim."""
+    data = itinerary.model_dump()
+    data["itinerary_text"] = _render_itinerary_steps(itinerary)
     return data
 
 

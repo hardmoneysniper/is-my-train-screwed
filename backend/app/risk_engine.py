@@ -220,7 +220,7 @@ def _feed_id(stop_id: str | None) -> str | None:
 _ROOSEVELT_TRAM_FEED_ID = "RIOCTram"
 
 
-def _tram_label(stop_id: str | None) -> str:
+def tram_label(stop_id: str | None) -> str:
     """A real, human-readable stand-in for a tram leg's always-empty
     route_short_name (2026-11-24 fix) -- live-testing found the model
     silently dropping the AirTrain->subway transfer's narration entirely,
@@ -572,11 +572,11 @@ def _transfer_risk_for_pair(conn: sqlite3.Connection, leg_i: Leg, leg_j: Leg, ro
     # docstring) -- narrating it as "" read, in live testing, like a
     # malformed/placeholder row rather than a real transfer participant,
     # and the model silently dropped that whole entry's narration as a
-    # result. _tram_label gives it a real, human-readable stand-in
+    # result. tram_label gives it a real, human-readable stand-in
     # instead (never affects routing/risk math, narration-only, same as
     # from_route/to_route always were).
-    from_route = leg_i.route_short_name or (_tram_label(leg_i.to_stop_id) if agency_i == "tram" else "")
-    to_route = leg_j.route_short_name or (_tram_label(leg_j.from_stop_id) if agency_j == "tram" else "")
+    from_route = leg_i.route_short_name or (tram_label(leg_i.to_stop_id) if agency_i == "tram" else "")
+    to_route = leg_j.route_short_name or (tram_label(leg_j.from_stop_id) if agency_j == "tram" else "")
     route_id_i = route_index.resolve(leg_i.route_short_name)
     route_id_j = route_index.resolve(leg_j.route_short_name)
     stop_id_i = _strip_feed_prefix(leg_i.to_stop_id) if leg_i.to_stop_id else None

@@ -1565,17 +1565,17 @@ async def test_plan_route_tool_result_carries_real_headsign_and_steps(monkeypatc
     assert "96 St" in tool_result_content
 
 
-def test_plan_route_tool_result_includes_a_real_walk_summary_per_walk_leg():
-    # Real, live-reported regression (2026-12-09): asking the model to
-    # condense a WALK leg's raw steps into natural language itself, on
-    # every turn, degraded to generic "walk to your destination" phrasing
-    # as SYSTEM_PROMPT grew across this session's many fixes -- OTP's own
-    # steps data stayed intact the whole time (confirmed live), only the
-    # narration degraded. Fix: condense once, deterministically, server-
-    # side (app/walk_narration.py's condense_walk_steps, the same
-    # function the Re-plan Agent's notifications already use) and give
-    # the model a real walk_summary string instead of raw steps to
-    # recompute from. This tests the data reaching the model is real and
+def test_plan_route_tool_result_includes_a_real_rendered_itinerary_text():
+    # Real, live-reported regression (2026-12-09): under this session's
+    # now-much-larger SYSTEM_PROMPT, a live reply narrated only the
+    # get_risk/reroute commentary and skipped the route's own steps
+    # entirely, even though plan_route's real legs were right there in
+    # its own tool result. Fix: render the whole itinerary's numbered
+    # steps once, deterministically, server-side (_render_itinerary_steps,
+    # reusing the same condense_walk_steps the Re-plan Agent's
+    # notifications already use for each WALK leg) and give the model a
+    # real itinerary_text string instead of raw legs/steps to recompute
+    # formatting from. This tests the data reaching the model is real and
     # present -- same honesty caveat as every other prompt-driven test in
     # this codebase; can't unit-test the model's own prose compliance.
     from app.agents.conversation_agent import _itinerary_payload
@@ -1597,12 +1597,14 @@ def test_plan_route_tool_result_includes_a_real_walk_summary_per_walk_leg():
     )
 
     payload = _itinerary_payload(itinerary)
+    text = payload["itinerary_text"]
 
-    walk_leg = payload["legs"][0]
-    assert "Fresh Pond Road" in walk_leg["walk_summary"]
-    assert "turn left" in walk_leg["walk_summary"].lower()
-    # The non-walk leg is untouched -- no walk_summary key added to it.
-    assert "walk_summary" not in payload["legs"][1]
+    assert "Fresh Pond Road" in text
+    assert "turn left" in text.lower()
+    assert "**Q58**" in text
+    assert "**Flushing**" in text
+    # The arrival step names the real final stop, not a placeholder.
+    assert "Arrive at Corona Av" in text
 
 
 # --- Task 3: user_location plumbing -----------------------------------------
