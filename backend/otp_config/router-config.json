@@ -83,6 +83,27 @@
       "url": "https://gtfsrt.prod.obanyc.com/tripUpdates?key=${MTA_BUSTIME_API_KEY}",
       "feedId": "MTA_NYCT_Bus_Brooklyn",
       "fuzzyTripMatching": false
+    },
+    {
+      "type": "stop-time-updater",
+      "frequency": "30s",
+      "url": "https://gtfsrt.prod.obanyc.com/tripUpdates?key=${MTA_BUSTIME_API_KEY}",
+      "feedId": "MTA_NYCT_Bus_Bronx",
+      "fuzzyTripMatching": false
+    },
+    {
+      "type": "stop-time-updater",
+      "frequency": "30s",
+      "url": "https://gtfsrt.prod.obanyc.com/tripUpdates?key=${MTA_BUSTIME_API_KEY}",
+      "feedId": "MTA_NYCT_Bus_StatenIsland",
+      "fuzzyTripMatching": false
+    },
+    {
+      "type": "stop-time-updater",
+      "frequency": "30s",
+      "url": "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/lirr%2Fgtfs-lirr",
+      "feedId": "LIRR",
+      "fuzzyTripMatching": true
     }
   ]
 }
