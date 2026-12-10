@@ -798,6 +798,40 @@ class ConversationAgent:
                 return True  # ambiguous result -- never auto-usable, no matter the turn
             return not conversation_history  # a single candidate, but never yet shown to the user
 
+        # 2026-12-09: real, live-reported regression -- a resolver call
+        # required to get fresh coordinates on a 'YES' confirmation turn
+        # (see the SYSTEM_PROMPT comment above this same date) can
+        # legitimately re-match the FULL original ambiguous candidate
+        # set, even once SYSTEM_PROMPT was told to reuse the exact
+        # already-confirmed wording -- live-reproduced the identical
+        # double-ask immediately after that prompt-only fix shipped,
+        # the same "a prompt instruction alone isn't reliable under this
+        # SYSTEM_PROMPT's size" lesson this file has already learned
+        # several times over (see created_trip_this_turn, the
+        # itinerary_text enforcement below). Code-level fix: if the
+        # assistant's own immediately-previous message already named one
+        # specific candidate from a fresh ambiguous batch (i.e. it's
+        # literally substring-present in that message -- the real
+        # display text SYSTEM_PROMPT already requires showing verbatim
+        # when confirming a match), the user's upcoming 'yes' is
+        # answering THAT, not re-opening the ambiguity -- collapse to
+        # just that one candidate instead of surfacing all of them again.
+        # Deterministic text matching only, never a guess: this can only
+        # pick a candidate that a real tool call already returned AND
+        # that was already shown to the user verbatim, never invents or
+        # substitutes one of its own.
+        def _collapse_to_already_confirmed(candidates: list[dict], display_text) -> list[dict]:
+            if len(candidates) <= 1 or not conversation_history:
+                return candidates
+            last_assistant_text = next(
+                (m["content"] for m in reversed(conversation_history) if m.get("role") == "assistant"),
+                None,
+            )
+            if not last_assistant_text:
+                return candidates
+            matches = [c for c in candidates if display_text(c) in last_assistant_text]
+            return matches if len(matches) == 1 else candidates
+
         # 2026-12-07 (user, "add harnesses... never fabricate anything"):
         # live-reproduced, repeatedly -- the model sometimes narrates "I'm
         # monitoring your trip... you're all set!" having never actually
@@ -885,6 +919,7 @@ class ConversationAgent:
                         pass  # the "no itinerary available yet" error shape -- nothing to track
                 elif tool_use.name == "find_stop":
                     matches = get_stop_index().find_by_name(tool_use.input["query"])
+                    matches = _collapse_to_already_confirmed(matches, lambda m: m["stop_name"])
                     _record_candidates([(m["lat"], m["lon"]) for m in matches])
                     content = json.dumps(matches)
                 elif tool_use.name == "find_address":
@@ -900,6 +935,7 @@ class ConversationAgent:
                         bias_lat=tool_use.input.get("near_lat"),
                         bias_lon=tool_use.input.get("near_lon"),
                     )
+                    place_result = _collapse_to_already_confirmed(place_result, lambda c: c["formatted"])
                     _record_candidates([(c["lat"], c["lon"]) for c in place_result])
                     content = json.dumps(place_result)
                 elif tool_use.name == "create_monitored_trip":

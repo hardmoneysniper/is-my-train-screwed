@@ -2208,6 +2208,104 @@ async def test_plan_route_allowed_for_a_single_candidate_on_a_later_turn(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_plan_route_allowed_when_a_fresh_find_place_call_remakes_an_already_confirmed_candidate(monkeypatch):
+    # Real, live-reported regression (2026-12-09): "I am going to jfk t4
+    # from trader joes" -> "terminal 4 entrance" (narrowed to one
+    # candidate, "Terminal 4, JFK Access Road") -> "yes" -- the required
+    # fresh-coordinates find_place call on this 'YES' turn re-matched the
+    # FULL original multi-candidate batch (main entrance + pickup areas),
+    # and the model got re-blocked into asking the same disambiguation
+    # question all over again, even after a SYSTEM_PROMPT-only fix asked
+    # it to reuse the confirmed wording (live-reproduced the identical
+    # loop immediately after that shipped). The assistant's own prior
+    # message already named one specific candidate verbatim -- the fix
+    # collapses the fresh ambiguous batch down to that one instead of
+    # re-surfacing all of them, so plan_route proceeds rather than being
+    # blocked again.
+    agent = ConversationAgent()
+    captured_messages = []
+    history = [
+        {"role": "user", "content": "I am going to jfk t4 from trader joes on 32nd st"},
+        {"role": "assistant", "content": "Did you mean the main entrance or a pick-up area?"},
+        {"role": "user", "content": "terminal 4 entrance"},
+        {"role": "assistant", "content": "Got it -- to Terminal 4, JFK Access Road. Reply YES if this is correct."},
+    ]
+
+    async def fake_create(messages):
+        captured_messages.append(messages)
+        if len(captured_messages) == 1:
+            return _tool_use_response("find_place", {"query": "JFK Terminal 4"})
+        if len(captured_messages) == 2:
+            return _tool_use_response("plan_route", {
+                "from_lat": 40.7447, "from_lon": -73.9826,
+                "to_lat": 40.6519, "to_lon": -73.7842,
+            })
+        return _text_response("Here's your route.")
+
+    monkeypatch.setattr(agent, "_create", fake_create)
+    monkeypatch.setattr(
+        "app.agents.conversation_agent.resolve_location_description",
+        AsyncMock(return_value="JFK Terminal 4"),
+    )
+    monkeypatch.setattr(
+        "app.agents.conversation_agent.find_place",
+        AsyncMock(return_value=[
+            {"lat": 40.6519, "lon": -73.7842, "formatted": "Terminal 4, JFK Access Road"},
+            {"lat": 40.6498, "lon": -73.7881, "formatted": "Terminal 4 Pick-Up B, JFK Access Road"},
+            {"lat": 40.6502, "lon": -73.7875, "formatted": "Terminal 4 Pick-Up C, JFK Access Road"},
+        ]),
+    )
+    mock_plan_route = AsyncMock(return_value=[])
+    monkeypatch.setattr(agent._otp, "plan_route", mock_plan_route)
+
+    await agent.respond("yes", history, "anon-1")
+
+    mock_plan_route.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_plan_route_still_blocked_when_the_fresh_candidates_dont_match_anything_already_shown(monkeypatch):
+    # The collapse above must never fire on a genuinely new ambiguity --
+    # only when exactly one of the fresh candidates' real display text
+    # was already shown verbatim in the assistant's own prior message.
+    agent = ConversationAgent()
+    captured_messages = []
+    history = [
+        {"role": "assistant", "content": "Did you mean the Zara at 222 Broadway?"},
+    ]
+
+    async def fake_create(messages):
+        captured_messages.append(messages)
+        if len(captured_messages) == 1:
+            return _tool_use_response("find_place", {"query": "Koreatown"})
+        if len(captured_messages) == 2:
+            return _tool_use_response("plan_route", {
+                "from_lat": 40.7476419, "from_lon": -73.9865157,
+                "to_lat": 40.773008, "to_lon": -73.872411,
+            })
+        return _text_response("Which Koreatown location did you mean?")
+
+    monkeypatch.setattr(agent, "_create", fake_create)
+    monkeypatch.setattr(
+        "app.agents.conversation_agent.resolve_location_description",
+        AsyncMock(return_value="Koreatown"),
+    )
+    monkeypatch.setattr(
+        "app.agents.conversation_agent.find_place",
+        AsyncMock(return_value=[
+            {"lat": 40.7476419, "lon": -73.9865157, "formatted": "Manhattan, Koreatown"},
+            {"lat": 40.75061, "lon": -73.98768, "formatted": "Koreatown, Midtown West"},
+        ]),
+    )
+    mock_plan_route = AsyncMock(return_value=[])
+    monkeypatch.setattr(agent._otp, "plan_route", mock_plan_route)
+
+    await agent.respond("Koreatown to LaGuardia", history, "anon-1")
+
+    mock_plan_route.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_plan_route_allowed_when_coordinates_match_the_user_location_marker(monkeypatch):
     # The device-location marker is already exact -- it must never be
     # blocked by this gate, even on the very first message.
