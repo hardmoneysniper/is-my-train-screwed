@@ -206,7 +206,7 @@ def _strip_feed_prefix(stop_id: str) -> str:
     return bare if sep else stop_id
 
 
-def _feed_id(stop_id: str | None) -> str | None:
+def feed_id(stop_id: str | None) -> str | None:
     """The feedId portion of an OTP-formatted stop_id ("{feedId}:
     {entity_id}"), or None if absent -- used only to tell AirTrain's leg
     apart from the Roosevelt Island Tramway's (see _AIRTRAIN_FEED_ID),
@@ -229,7 +229,7 @@ def tram_label(stop_id: str | None) -> str:
     participant. route_short_name itself can't be used (see
     _AIRTRAIN_FEED_ID's docstring -- both real tram feeds give every
     route an empty short name), so this reads the feedId instead."""
-    feed = _feed_id(stop_id)
+    feed = feed_id(stop_id)
     if feed == _AIRTRAIN_FEED_ID:
         return "AirTrain"
     if feed == _ROOSEVELT_TRAM_FEED_ID:
@@ -612,7 +612,7 @@ def _transfer_risk_for_pair(conn: sqlite3.Connection, leg_i: Leg, leg_j: Leg, ro
 
     day_type, hour_bucket = _local_day_type_and_hour(leg_j.start_time_ms)
     buffer_seconds = (leg_j.start_time_ms - leg_i.end_time_ms) / 1000
-    is_airtrain_incoming = agency_i == "tram" and _feed_id(leg_i.to_stop_id) == _AIRTRAIN_FEED_ID
+    is_airtrain_incoming = agency_i == "tram" and feed_id(leg_i.to_stop_id) == _AIRTRAIN_FEED_ID
 
     p_miss, n, window_days, quality, typical_wait_seconds = _compute_transfer_risk(
         conn,

@@ -1252,15 +1252,15 @@ def test_tram_p_miss_is_none_when_not_airtrain():
 
 
 def test_feed_id_extracts_the_feed_prefix():
-    assert risk_engine._feed_id("JFKAirtrain:160559") == "JFKAirtrain"
+    assert risk_engine.feed_id("JFKAirtrain:160559") == "JFKAirtrain"
 
 
 def test_feed_id_returns_none_for_a_bare_id():
-    assert risk_engine._feed_id("160559") is None
+    assert risk_engine.feed_id("160559") is None
 
 
 def test_feed_id_returns_none_for_none():
-    assert risk_engine._feed_id(None) is None
+    assert risk_engine.feed_id(None) is None
 
 
 def testtram_label_distinguishes_airtrain_from_roosevelt_island_tram():

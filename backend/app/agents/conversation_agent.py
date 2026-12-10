@@ -191,7 +191,8 @@ SYSTEM_PROMPT = (
     "it, e.g.:\n"
     "1. Walk 8 min to Roosevelt Island: Head east on sidewalk, then turn "
     "left on Main St.\n"
-    "2. Board the **M** toward **Forest Hills-71 Av**.\n"
+    "2. Board the **M** toward **Forest Hills-71 Av**, get off at 74 "
+    "St/Roosevelt Av Station.\n"
     "3. Walk 4 min to 74 St/Roosevelt Av Station: ...\n"
     "4. Board the **Q70-SBS** toward **LAGUARDIA LINK FARE FREE TERMINALS "
     "B-C**.\n"
@@ -437,6 +438,11 @@ def _uncited_percentage_claims(text: str, real_percentages: list[float]) -> list
     return bad
 
 
+# feedId strings from otp_config/build-config.json's transitFeeds list --
+# the only two RAIL-mode (route_type=2) feeds this project loads into OTP.
+_RAIL_FEED_TO_AGENCY = {"LIRR": "LIRR", "MNR": "MNR"}
+
+
 def route_label(leg) -> str:
     """A leg's real route label for narration -- route_short_name when
     present, or (for a TRAM leg, whose real GTFS feeds give every route
@@ -459,12 +465,26 @@ def route_label(leg) -> str:
     fetched before. Added to the GraphQL query/Leg model instead of
     hardcoding "LIRR"/"Metro-North" text, since a hardcoded agency name
     would be less informative than the real branch name and wouldn't
-    generalize to any other feed with the same empty-short-name gap."""
+    generalize to any other feed with the same empty-short-name gap.
+
+    2026-12-10 (user): "LIRR [Ronkonkoma Branch]"/"MNR [New Haven Branch]"
+    instead of the bare branch name -- without the agency name, a rider
+    can't tell at a glance which of the two commuter rail systems a
+    branch name belongs to (plenty of names aren't self-evidently one or
+    the other). Keyed off the real feedId prefix on the leg's own
+    stop_id ("LIRR:"/"MNR:" -- confirmed against otp_config/build-
+    config.json's transitFeeds, same real-data-driven pattern as
+    tram_label distinguishing AirTrain from the Roosevelt Island
+    Tramway), not the route_long_name text itself, since a branch name
+    alone can't reliably tell you which system it's on either."""
     if leg.route_short_name:
         return leg.route_short_name
     if leg.mode == "TRAM":
         return risk_engine.tram_label(leg.to_stop_id or leg.from_stop_id)
     if leg.route_long_name:
+        rail_agency = _RAIL_FEED_TO_AGENCY.get(risk_engine.feed_id(leg.to_stop_id or leg.from_stop_id))
+        if rail_agency:
+            return f"{rail_agency} [{leg.route_long_name}]"
         return leg.route_long_name
     return leg.mode
 
@@ -510,12 +530,22 @@ def _render_itinerary_steps(itinerary: Itinerary) -> str:
             step_num += 1
         else:
             route = route_label(leg)
-            if leg.headsign:
-                lines.append(f"{step_num}. Board the **{route}** toward **{leg.headsign}**.")
-            else:
-                lines.append(f"{step_num}. Board the **{route}**.")
+            board = f"Board the **{route}** toward **{leg.headsign}**" if leg.headsign else f"Board the **{route}**"
+            is_last_leg = idx == len(legs) - 1
+            # Real, live-reported gap (2026-12-10): a transit leg that
+            # isn't the itinerary's last leg (i.e. every transfer) never
+            # said where to get off at all -- the next line jumped
+            # straight to "Walk N min to <destination>" (or another board
+            # line), silently relying on the rider to infer that the walk's
+            # start is wherever they just got off. Matches
+            # replan_agent.py's _leg_narration, which already said this
+            # correctly in a re-plan notification -- the live chat was the
+            # one place this was missing. The itinerary's OWN last leg
+            # still only gets "Arrive at X" (below), never a redundant
+            # "get off at X" right before it.
+            lines.append(f"{step_num}. {board}." if is_last_leg else f"{step_num}. {board}, get off at {leg.to_stop_name}.")
             step_num += 1
-            if idx == len(legs) - 1:
+            if is_last_leg:
                 lines.append(f"{step_num}. Arrive at {destination}.")
                 step_num += 1
     return "\n".join(lines)

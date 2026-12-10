@@ -319,16 +319,17 @@ def test_build_notification_labels_a_rail_leg_via_its_real_branch_name():
 
     itinerary = Itinerary(duration_seconds=2400, legs=[
         Leg(
+            # "LIRR:" -- the real feedId from otp_config/build-config.json.
             mode="RAIL", route_short_name=None, route_long_name="Long Beach Branch", headsign="Long Beach",
-            from_stop_id="LI:237", from_stop_name="Penn Station",
-            to_stop_id="LI:37", to_stop_name="Long Beach",
+            from_stop_id="LIRR:237", from_stop_name="Penn Station",
+            to_stop_id="LIRR:37", to_stop_name="Long Beach",
             start_time_ms=_local_ms(2026, 9, 1, 8), end_time_ms=_local_ms(2026, 9, 1, 8, 40),
         ),
     ])
 
     text = _build_notification(itinerary, [], None)
 
-    assert "Board the Long Beach Branch toward Long Beach, get off at Long Beach." in text
+    assert "Board the LIRR [Long Beach Branch] toward Long Beach, get off at Long Beach." in text
     assert "RAIL" not in text
 
 

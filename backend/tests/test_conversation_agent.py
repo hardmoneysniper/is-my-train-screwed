@@ -1811,9 +1811,12 @@ def test_render_itinerary_steps_labels_a_rail_leg_via_its_real_branch_name():
         duration_seconds=2400,
         legs=[
             Leg(
+                # "LIRR:" -- the real feedId configured in
+                # otp_config/build-config.json's transitFeeds list for
+                # lirr.zip, confirmed directly against that file.
                 mode="RAIL", route_short_name=None, route_long_name="Long Beach Branch",
-                from_stop_id="LI:237", from_stop_name="Penn Station",
-                to_stop_id="LI:37", to_stop_name="Long Beach",
+                from_stop_id="LIRR:237", from_stop_name="Penn Station",
+                to_stop_id="LIRR:37", to_stop_name="Long Beach",
                 start_time_ms=0, end_time_ms=2400000, headsign="Long Beach",
             ),
         ],
@@ -1821,8 +1824,74 @@ def test_render_itinerary_steps_labels_a_rail_leg_via_its_real_branch_name():
 
     text = _render_itinerary_steps(itinerary)
 
-    assert "**Long Beach Branch**" in text
+    # 2026-12-10 (user): the agency name alone -- "LIRR"/"MNR" -- isn't
+    # enough either; it has to be paired with the real branch name so a
+    # rider knows both which system AND which branch to board.
+    assert "**LIRR [Long Beach Branch]**" in text
     assert "**RAIL**" not in text
+
+
+def test_render_itinerary_steps_labels_an_mnr_leg_with_the_mnr_prefix():
+    # Same fix, the other real commuter rail feed -- "MNR:" is the real
+    # feedId configured for mnr.zip in otp_config/build-config.json.
+    from app.agents.conversation_agent import _render_itinerary_steps
+
+    itinerary = Itinerary(
+        duration_seconds=2400,
+        legs=[
+            Leg(
+                mode="RAIL", route_short_name=None, route_long_name="New Haven",
+                from_stop_id="MNR:1", from_stop_name="Grand Central",
+                to_stop_id="MNR:40", to_stop_name="New Haven",
+                start_time_ms=0, end_time_ms=2400000, headsign="New Haven",
+            ),
+        ],
+    )
+
+    text = _render_itinerary_steps(itinerary)
+
+    assert "**MNR [New Haven]**" in text
+
+
+def test_render_itinerary_steps_says_get_off_at_for_a_transfer_leg():
+    # Real, live-reported gap (2026-12-10): a transit leg that isn't the
+    # itinerary's last leg (i.e. every transfer) never said where to get
+    # off at all -- the next line jumped straight to "Walk N min to
+    # <destination>" with no explicit hand-off. Must hold for every
+    # transit mode, not just one -- this itinerary deliberately mixes
+    # SUBWAY and BUS legs with a WALK transfer between them.
+    from app.agents.conversation_agent import _render_itinerary_steps
+
+    itinerary = Itinerary(
+        duration_seconds=1800,
+        legs=[
+            Leg(
+                mode="SUBWAY", route_short_name="F", headsign="Jamaica-179 St",
+                from_stop_id="x:1", from_stop_name="Roosevelt Island",
+                to_stop_id="x:2", to_stop_name="74 St-Broadway",
+                start_time_ms=0, end_time_ms=600000,
+            ),
+            Leg(
+                mode="WALK", from_stop_id="x:2", from_stop_name="74 St-Broadway",
+                to_stop_id="x:3", to_stop_name="74 St-Roosevelt Av",
+                start_time_ms=600000, end_time_ms=720000,
+            ),
+            Leg(
+                mode="BUS", route_short_name="Q70-SBS", headsign="LaGuardia Airport",
+                from_stop_id="x:3", from_stop_name="74 St-Roosevelt Av",
+                to_stop_id="x:4", to_stop_name="LaGuardia/Terminal B",
+                start_time_ms=720000, end_time_ms=1800000,
+            ),
+        ],
+    )
+
+    text = _render_itinerary_steps(itinerary)
+
+    assert "Board the **F** toward **Jamaica-179 St**, get off at 74 St-Broadway." in text
+    # The itinerary's own LAST leg still only gets "Arrive at X" -- never
+    # a redundant "get off at X" right before it.
+    assert "get off at LaGuardia/Terminal B" not in text
+    assert "Arrive at LaGuardia/Terminal B" in text
 
 
 @pytest.mark.asyncio
