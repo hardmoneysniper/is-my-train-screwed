@@ -45,7 +45,7 @@ import sqlite3
 from datetime import datetime, timezone
 
 from app import deadline, risk_engine
-from app.agents.conversation_agent import CITATION_FOOTER_TEMPLATE
+from app.agents.conversation_agent import CITATION_FOOTER_TEMPLATE, route_label
 from app.config import settings
 from app.models.monitoring import MonitoredTrip
 from app.models.transit import Itinerary
@@ -110,7 +110,12 @@ def _leg_narration(leg) -> str | None:
             destination = "your destination" if leg.to_stop_id is None else leg.to_stop_name
             return f"Follow the signs to {destination}."
         return summary
-    board = f"Board the {leg.route_short_name or '?'}"
+    # Same route-label precedence as conversation_agent._render_itinerary_steps
+    # (route_short_name -> tram stand-in -> route_long_name -> raw mode) --
+    # one shared definition so a notification's wording never drifts from
+    # the live chat's (see route_label's docstring for the LIRR/MNR gap
+    # this closes: both feeds have no usable route_short_name).
+    board = f"Board the {route_label(leg)}"
     if leg.headsign:
         board += f" toward {leg.headsign}"
     return f"{board}, get off at {leg.to_stop_name}."

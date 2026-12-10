@@ -1795,6 +1795,36 @@ def test_render_itinerary_steps_labels_a_tram_leg_via_shared_tram_label():
     assert "Arrive at Terminal 4" in text
 
 
+def test_render_itinerary_steps_labels_a_rail_leg_via_its_real_branch_name():
+    # Real, live-reported regression (2026-12-09): LIRR's routes.txt has
+    # no route_short_name column at all, and MNR's has the column but
+    # it's empty for every real route (checked directly against both
+    # zips) -- so this previously fell through to the raw OTP GraphQL
+    # mode enum value ("RAIL") instead of a real route name. Unlike
+    # tram/airtrain (whose route_long_name is a per-branch-not-service
+    # name), commuter rail's route_long_name IS the real, correct
+    # per-leg name ("Long Beach Branch", "Hudson", ...) -- now fetched
+    # from OTP and used as the fallback before the raw mode string.
+    from app.agents.conversation_agent import _render_itinerary_steps
+
+    itinerary = Itinerary(
+        duration_seconds=2400,
+        legs=[
+            Leg(
+                mode="RAIL", route_short_name=None, route_long_name="Long Beach Branch",
+                from_stop_id="LI:237", from_stop_name="Penn Station",
+                to_stop_id="LI:37", to_stop_name="Long Beach",
+                start_time_ms=0, end_time_ms=2400000, headsign="Long Beach",
+            ),
+        ],
+    )
+
+    text = _render_itinerary_steps(itinerary)
+
+    assert "**Long Beach Branch**" in text
+    assert "**RAIL**" not in text
+
+
 @pytest.mark.asyncio
 async def test_only_the_primary_itinerary_gets_a_rendered_itinerary_text():
     # Real, live-reported regression (2026-12-09): once every itinerary

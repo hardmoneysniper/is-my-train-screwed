@@ -197,6 +197,48 @@ async def test_plan_route_defaults_new_fields_when_absent():
     assert leg.to_lon is None
 
 
+@pytest.mark.asyncio
+async def test_plan_route_parses_route_long_name():
+    # Real, live-reported regression (2026-12-09): LIRR/MNR have no
+    # usable route_short_name (see route_label's docstring in
+    # conversation_agent.py), so route_long_name (the real branch name,
+    # e.g. "Long Beach Branch") must be fetched and parsed too.
+    response = {
+        "data": {
+            "plan": {
+                "itineraries": [
+                    {
+                        "duration": 2400,
+                        "legs": [
+                            {
+                                "mode": "RAIL",
+                                "route": {"shortName": None, "longName": "Long Beach Branch"},
+                                "from": {"name": "Penn Station", "stop": {"gtfsId": "LI:237"}},
+                                "to": {"name": "Long Beach", "stop": {"gtfsId": "LI:37"}},
+                                "startTime": 1755100800000,
+                                "endTime": 1755103200000,
+                            }
+                        ],
+                    }
+                ]
+            }
+        }
+    }
+    client = OTPClient(base_url="http://localhost:8080")
+    mock_response = MagicMock()
+    mock_response.json.return_value = response
+    mock_response.raise_for_status = lambda: None
+    with patch(
+        "app.routing.otp_client.httpx.AsyncClient.post",
+        new_callable=AsyncMock,
+        return_value=mock_response,
+    ) as mock_post:
+        itineraries = await client.plan_route(40.75, -73.99, 40.59, -73.66)
+
+    assert "longName" in mock_post.await_args.kwargs["json"]["query"]
+    assert itineraries[0].legs[0].route_long_name == "Long Beach Branch"
+
+
 def test_old_shaped_stored_itinerary_snapshot_still_round_trips():
     """A monitored_trips.itinerary_snapshot row written before this task
     (no steps/headsign/lat-lon keys in its stored JSON at all) must still

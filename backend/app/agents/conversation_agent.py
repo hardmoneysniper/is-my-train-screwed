@@ -427,16 +427,35 @@ def _uncited_percentage_claims(text: str, real_percentages: list[float]) -> list
     return bad
 
 
-def _route_label(leg) -> str:
+def route_label(leg) -> str:
     """A leg's real route label for narration -- route_short_name when
     present, or (for a TRAM leg, whose real GTFS feeds give every route
-    an empty short_name) the same real feedId-based stand-in
-    risk_engine.tram_label already gives get_risk's own transfer-
-    matching, so the two stay consistent rather than drifting apart."""
+    an empty short_name AND a per-branch-not-per-service long_name, e.g.
+    "Howard Beach"/"Roosevelt Island Aerial Tramway") the same real
+    feedId-based stand-in risk_engine.tram_label already gives
+    get_risk's own transfer-matching, so the two stay consistent rather
+    than drifting apart.
+
+    Real, live-reported regression (2026-12-09): LIRR and Metro-North's
+    real GTFS feeds have no usable route_short_name either (LIRR's
+    routes.txt has no such column at all; MNR's column exists but is
+    empty for every route -- checked directly against both zips), so
+    this fell through to the final `return leg.mode` fallback and
+    narrated OTP's raw GraphQL mode enum value ("RAIL") as if it were a
+    route name. Unlike tram/airtrain, commuter rail's real
+    route_long_name IS the correct per-leg service name (LIRR: "Long
+    Beach Branch", "Babylon Branch", ...; MNR: "Hudson", "Harlem",
+    "New Haven", ...) -- a real signal OTP already returns, just never
+    fetched before. Added to the GraphQL query/Leg model instead of
+    hardcoding "LIRR"/"Metro-North" text, since a hardcoded agency name
+    would be less informative than the real branch name and wouldn't
+    generalize to any other feed with the same empty-short-name gap."""
     if leg.route_short_name:
         return leg.route_short_name
     if leg.mode == "TRAM":
         return risk_engine.tram_label(leg.to_stop_id or leg.from_stop_id)
+    if leg.route_long_name:
+        return leg.route_long_name
     return leg.mode
 
 
@@ -480,7 +499,7 @@ def _render_itinerary_steps(itinerary: Itinerary) -> str:
                 lines.append(f"{step_num}. Walk {duration_min} min to {destination}.")
             step_num += 1
         else:
-            route = _route_label(leg)
+            route = route_label(leg)
             if leg.headsign:
                 lines.append(f"{step_num}. Board the **{route}** toward **{leg.headsign}**.")
             else:

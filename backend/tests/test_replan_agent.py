@@ -310,6 +310,28 @@ def test_build_notification_board_instruction_omits_toward_when_headsign_missing
     assert "toward" not in text
 
 
+def test_build_notification_labels_a_rail_leg_via_its_real_branch_name():
+    # Same real gap as conversation_agent's route_label (2026-12-09):
+    # LIRR/MNR have no usable route_short_name, so this must fall back
+    # to the real route_long_name branch name, not the raw "RAIL" mode
+    # string nor "?".
+    from app.agents.replan_agent import _build_notification
+
+    itinerary = Itinerary(duration_seconds=2400, legs=[
+        Leg(
+            mode="RAIL", route_short_name=None, route_long_name="Long Beach Branch", headsign="Long Beach",
+            from_stop_id="LI:237", from_stop_name="Penn Station",
+            to_stop_id="LI:37", to_stop_name="Long Beach",
+            start_time_ms=_local_ms(2026, 9, 1, 8), end_time_ms=_local_ms(2026, 9, 1, 8, 40),
+        ),
+    ])
+
+    text = _build_notification(itinerary, [], None)
+
+    assert "Board the Long Beach Branch toward Long Beach, get off at Long Beach." in text
+    assert "RAIL" not in text
+
+
 # --- Test 1: zero-transfer trip reroutes into a real transfer risk -------
 
 

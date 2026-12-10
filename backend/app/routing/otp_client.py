@@ -8,7 +8,7 @@ query Plan($fromLat: Float!, $fromLon: Float!, $toLat: Float!, $toLon: Float!) {
       duration
       legs {
         mode
-        route { shortName }
+        route { shortName longName }
         from { name stop { gtfsId } lat lon }
         to { name stop { gtfsId } lat lon }
         startTime
@@ -48,6 +48,7 @@ class OTPClient:
                     Leg(
                         mode=leg["mode"],
                         route_short_name=(leg.get("route") or {}).get("shortName"),
+                        route_long_name=(leg.get("route") or {}).get("longName"),
                         from_stop_id=(leg["from"].get("stop") or {}).get("gtfsId"),
                         from_stop_name=leg["from"]["name"],
                         to_stop_id=(leg["to"].get("stop") or {}).get("gtfsId"),

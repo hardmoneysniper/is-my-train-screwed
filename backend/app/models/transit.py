@@ -14,6 +14,7 @@ class Leg(BaseModel):
     mode: str
     agency: str = "MTA"
     route_short_name: str | None = None
+    route_long_name: str | None = None
     from_stop_id: str | None = None
     from_stop_name: str
     to_stop_id: str | None = None
