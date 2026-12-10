@@ -2250,9 +2250,17 @@ async def test_plan_route_allowed_when_a_fresh_find_place_call_remakes_an_alread
     monkeypatch.setattr(
         "app.agents.conversation_agent.find_place",
         AsyncMock(return_value=[
-            {"lat": 40.6519, "lon": -73.7842, "formatted": "Terminal 4, JFK Access Road"},
-            {"lat": 40.6498, "lon": -73.7881, "formatted": "Terminal 4 Pick-Up B, JFK Access Road"},
-            {"lat": 40.6502, "lon": -73.7875, "formatted": "Terminal 4 Pick-Up C, JFK Access Road"},
+            # Real Geoapify formatted strings (2026-12-10 live incident) --
+            # ALWAYS carry a trailing ", <city>, <state> <zip>, <country>"
+            # that the model's own confirmation text never repeats. A first
+            # version of this test used shortened fixtures without that
+            # boilerplate, which happened to pass even with the real bug
+            # still in place (the bug only ever manifested against the
+            # genuine Geoapify response shape) -- these are the real strings
+            # from the live incident's logs.
+            {"lat": 40.6519, "lon": -73.7842, "formatted": "Terminal 4, JFK Access Road, New York, NY 11430, United States of America"},
+            {"lat": 40.6498, "lon": -73.7881, "formatted": "Terminal 4 Pick-Up B, JFK Access Road, New York, NY 11430, United States of America"},
+            {"lat": 40.6502, "lon": -73.7875, "formatted": "Terminal 4 Pick-Up C, JFK Access Road, New York, NY 11430, United States of America"},
         ]),
     )
     mock_plan_route = AsyncMock(return_value=[])
@@ -2261,6 +2269,66 @@ async def test_plan_route_allowed_when_a_fresh_find_place_call_remakes_an_alread
     await agent.respond("yes", history, "anon-1")
 
     mock_plan_route.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_plan_route_allowed_repeatedly_across_many_yes_turns_with_real_geoapify_boilerplate(monkeypatch):
+    # Real, live-reported incident (2026-12-10): this exact scenario (JFK
+    # Terminal 4's real 4-candidate geocoder response, always suffixed
+    # with ", New York, NY 11430, United States of America") caused a
+    # genuine INFINITE loop in production -- plan_route was blocked on
+    # every single turn, no matter how many times the user replied YES,
+    # because the collapse fix shipped in 9aa756e matched on the FULL
+    # formatted string (never found, since the model never echoes the
+    # city/state/zip/country suffix). Fixed by matching on just the
+    # leading comma-segment instead. This test calls respond() twice in a
+    # row (simulating two consecutive YES replies) to prove it's not a
+    # one-shot fluke.
+    agent = ConversationAgent()
+    history = [
+        {"role": "user", "content": "im going to jfk t4 from cvs on 32nd st"},
+        {"role": "assistant", "content": "Got one match for the CVS, but multiple options for JFK Terminal 4. Which terminal entrance did you mean?"},
+        {"role": "user", "content": "main entrance"},
+        {"role": "assistant", "content": "Got it -- from 49 West 32nd Street to Terminal 4, JFK Access Road. Reply YES if this is correct."},
+    ]
+    find_place_mock = AsyncMock(return_value=[
+        {"lat": 40.6439222, "lon": -73.7824099, "formatted": "Terminal 4, JFK Access Road, New York, NY 11430, United States of America"},
+        {"lat": 40.644705, "lon": -73.7824977, "formatted": "Terminal 4 Pick-Up C, JFK Access Road, New York, NY 11430, United States of America"},
+        {"lat": 40.6448617, "lon": -73.7819157, "formatted": "Terminal 4 Pick-Up D, JFK Access Road, New York, NY 11430, United States of America"},
+    ])
+    monkeypatch.setattr("app.agents.conversation_agent.find_place", find_place_mock)
+    monkeypatch.setattr(
+        "app.agents.conversation_agent.resolve_location_description",
+        AsyncMock(return_value="Terminal 4, JFK Access Road"),
+    )
+    monkeypatch.setattr(
+        "app.agents.conversation_agent.geocode_address",
+        AsyncMock(return_value={"lat": 40.747738, "lon": -73.986849}),
+    )
+
+    for _ in range(2):
+        captured_messages = []
+
+        async def fake_create(messages, _captured=captured_messages):
+            _captured.append(messages)
+            if len(_captured) == 1:
+                return _tool_use_response("find_address", {"address": "49 West 32nd Street, Manhattan"})
+            if len(_captured) == 2:
+                return _tool_use_response("find_place", {"query": "Terminal 4, JFK Access Road"})
+            if len(_captured) == 3:
+                return _tool_use_response("plan_route", {
+                    "from_lat": 40.747738, "from_lon": -73.986849,
+                    "to_lat": 40.6439222, "to_lon": -73.7824099,
+                })
+            return _text_response("Here's your route.")
+
+        monkeypatch.setattr(agent, "_create", fake_create)
+        mock_plan_route = AsyncMock(return_value=[])
+        monkeypatch.setattr(agent._otp, "plan_route", mock_plan_route)
+
+        await agent.respond("yes", history, "anon-1")
+
+        mock_plan_route.assert_awaited_once()
 
 
 @pytest.mark.asyncio

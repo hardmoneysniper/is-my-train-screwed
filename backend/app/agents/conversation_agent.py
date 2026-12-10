@@ -112,20 +112,7 @@ SYSTEM_PROMPT = (
     "approximate or recall a place's coordinates from your own earlier "
     "phrasing or general knowledge, even for a well-known place (an "
     "airport terminal, a landmark), and even if the user already "
-    "confirmed it earlier. Real, live-reported regression (2026-12-09): "
-    "on a 'YES' turn, pass find_stop/find_address/find_place the SAME "
-    "specific wording you already disambiguated to and showed the user "
-    "in the confirmation message (e.g. 'Terminal 4 entrance at JFK Access "
-    "Road') — NOT the user's original, broader first phrasing (e.g. "
-    "'JFK Terminal 4') — as the query/address argument. A broader query "
-    "can legitimately re-match several candidates (the same ones the "
-    "earlier disambiguation already narrowed down), which forces the "
-    "SAME 'did you mean X or Y' question onto a place the user already "
-    "picked, instead of silently re-resolving to it. If the fresh call "
-    "unexpectedly returns more than one match even for that specific "
-    "wording, treat it as a genuinely new ambiguity and ask again — just "
-    "never cause that by reverting to vaguer wording than what's already "
-    "resolved. If the user refers to their "
+    "confirmed it earlier. If the user refers to their "
     "current location (e.g. 'from here', 'near me') and a "
     "[User's current location: ...] marker is present on the message, use "
     "those coordinates directly with plan_route — never call find_stop for "
@@ -945,7 +932,21 @@ class ConversationAgent:
                         bias_lat=tool_use.input.get("near_lat"),
                         bias_lon=tool_use.input.get("near_lon"),
                     )
-                    place_result = _collapse_to_already_confirmed(place_result, lambda c: c["formatted"])
+                    # Real, live-reported regression (2026-12-10): matching
+                    # on the FULL formatted string never collapsed anything
+                    # -- Geoapify's formatted field always carries a trailing
+                    # ", <city>, <state> <zip>, <country>" (e.g. ", New York,
+                    # NY 11430, United States of America") that the model
+                    # never bothers repeating when it confirms a match, so
+                    # the full-string check always missed and every
+                    # candidate stayed ambiguous forever -- plan_route was
+                    # blocked on every single turn, no matter how many times
+                    # the user replied YES. The leading, comma-delimited
+                    # segment (e.g. "Terminal 4") is the actual distinguishing
+                    # part the model does echo, and is still unique across
+                    # real candidates sharing that boilerplate (e.g. "Terminal
+                    # 4" vs "Terminal 4 Pick-Up C").
+                    place_result = _collapse_to_already_confirmed(place_result, lambda c: c["formatted"].split(",")[0])
                     _record_candidates([(c["lat"], c["lon"]) for c in place_result])
                     content = json.dumps(place_result)
                 elif tool_use.name == "create_monitored_trip":
