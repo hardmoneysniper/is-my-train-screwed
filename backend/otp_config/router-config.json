@@ -104,13 +104,6 @@
       "url": "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/lirr%2Fgtfs-lirr",
       "feedId": "LIRR",
       "fuzzyTripMatching": true
-    },
-    {
-      "type": "stop-time-updater",
-      "frequency": "30s",
-      "url": "${REALTIME_PROXY_BASE_URL}/rt/mnr",
-      "feedId": "MNR",
-      "fuzzyTripMatching": true
     }
   ]
 }
