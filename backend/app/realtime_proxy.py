@@ -177,6 +177,20 @@ def _rewrite(content: bytes, index: TripIndex) -> bytes:
     return feed.SerializeToString()
 
 
+@app.get("/rt/mnr")
+async def rewritten_mnr_feed():
+    async with httpx.AsyncClient() as client:
+        response = await client.get(MNR_URL, timeout=15)
+        response.raise_for_status()
+
+    return Response(content=_rewrite(response.content, _mnr_trip_index), media_type="application/x-protobuf")
+
+
+# Real bug, caught live (2026-12-10): registered AFTER /rt/mnr above --
+# FastAPI/Starlette match routes in registration order, and this
+# parameterized path matches ANY string including "mnr", so declaring it
+# first silently 404'd every MNR poll (feed_group="mnr" isn't a key in
+# FEED_GROUPS) before the dedicated handler above ever got a chance to run.
 @app.get("/rt/{feed_group}")
 async def rewritten_feed(feed_group: str):
     if feed_group not in FEED_GROUPS:
@@ -188,12 +202,3 @@ async def rewritten_feed(feed_group: str):
         response.raise_for_status()
 
     return Response(content=_rewrite(response.content, _trip_index), media_type="application/x-protobuf")
-
-
-@app.get("/rt/mnr")
-async def rewritten_mnr_feed():
-    async with httpx.AsyncClient() as client:
-        response = await client.get(MNR_URL, timeout=15)
-        response.raise_for_status()
-
-    return Response(content=_rewrite(response.content, _mnr_trip_index), media_type="application/x-protobuf")
