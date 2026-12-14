@@ -956,6 +956,39 @@ class ConversationAgent:
                     content = json.dumps(result)
                 elif tool_use.name == "find_place":
                     original_query = tool_use.input["query"]
+                    # Real, live-reported regression (2026-12-14): "41 Mott
+                    # Street to LaGuardia Terminal B" -> turn 1 correctly
+                    # called find_stop and got the real curbside bus stop.
+                    # On the 'yes' confirmation turn, the model skipped
+                    # find_stop and called find_place for the SAME exact
+                    # text instead -- a generic Geoapify address geocode
+                    # landed ~780m from the real stop, at a building on
+                    # airport grounds but nowhere near a bus stop, and OTP
+                    # (correctly, given that input) produced a route with
+                    # an unnecessary ~12-minute walk. Live-reproduced as
+                    # genuine model tool-choice inconsistency (repeat runs
+                    # of the identical turns call find_stop correctly) --
+                    # same "prompt wording alone isn't reliable enough"
+                    # class of bug this file already has precedent for
+                    # fixing with a code-level gate, not a better-worded
+                    # prompt. The real GTFS stop index is strictly more
+                    # authoritative than a generic address geocode
+                    # whenever it has a real match for this exact text, so
+                    # check it first regardless of which tool the model
+                    # actually picked, and skip find_place's own Geoapify
+                    # call entirely when it does.
+                    stop_matches = get_stop_index().find_by_name(original_query)
+                    if stop_matches:
+                        stop_matches = _collapse_to_already_confirmed(stop_matches, lambda m: m["stop_name"])
+                        _record_candidates([(m["lat"], m["lon"]) for m in stop_matches])
+                        content = json.dumps(stop_matches)
+                        logging.info(f"[tool-trace] find_place input={tool_use.input} -> deferred to find_stop: {content[:600]}")
+                        tool_results.append({
+                            "type": "tool_result",
+                            "tool_use_id": tool_use.id,
+                            "content": content,
+                        })
+                        continue
                     resolved_query = await resolve_location_description(original_query)
                     place_result = await find_place(
                         resolved_query, original_query,

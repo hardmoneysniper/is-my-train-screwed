@@ -2157,6 +2157,109 @@ async def test_find_place_tool_forwards_near_lat_lon_when_the_model_supplies_the
     )
 
 
+@pytest.mark.asyncio
+async def test_find_place_defers_to_a_real_gtfs_stop_match_instead_of_geocoding(monkeypatch):
+    # Real, live-reported regression (2026-12-14): for "41 Mott Street to
+    # LaGuardia Terminal B", turn 1 correctly called find_stop and got the
+    # real curbside bus stop (904242, LAGUARDIA/TERMINAL B). On the 'yes'
+    # confirmation turn, the model skipped find_stop entirely and called
+    # find_place for the SAME exact text instead -- Geoapify's address
+    # geocode landed ~780m away at a generic "Operations Building 30,
+    # Marine Terminal Road" address, and OTP (correctly, given that input)
+    # produced a route that got off a stop early and walked ~12 minutes
+    # instead of arriving directly at the real stop. Live-reproduced via
+    # repeated real /chat calls against production: this is genuine model
+    # tool-choice inconsistency (3 repeat runs of the identical turns all
+    # called find_stop correctly), not a deterministic every-time bug --
+    # exactly the kind of "prompt wording alone isn't reliable enough"
+    # case this file already has precedent for fixing with a code-level
+    # gate (candidate_ambiguous, created_trip_this_turn, etc.), not a
+    # better-worded prompt. Fix: whenever find_place is dispatched, check
+    # the real GTFS stop index for the same query text first -- if it's
+    # really a transit stop's name, that's strictly more authoritative
+    # than a generic address geocode, and find_place's own Geoapify call
+    # (and any error risk from it) is skipped entirely. Uses the real,
+    # unmocked get_stop_index() against real GTFS data (same precedent as
+    # test_plan_route_allowed_once_a_cross_feed_duplicate_stop_is_confirmed
+    # in test_nearest_stop.py's sibling file) to prove this against the
+    # real stop data, not a fixture that could drift from it.
+    agent = ConversationAgent()
+    captured_messages = []
+
+    async def fake_create(messages):
+        captured_messages.append(messages)
+        if len(captured_messages) == 1:
+            return _tool_use_response("find_place", {"query": "LaGuardia Terminal B"})
+        return _text_response("Found it.")
+
+    monkeypatch.setattr(agent, "_create", fake_create)
+    mock_find_place = AsyncMock(return_value=[
+        {"lat": 40.7715947, "lon": -73.8850331, "formatted": "LaGuardia Airport Operations Building 30, Marine Terminal Road"},
+    ])
+    monkeypatch.setattr("app.agents.conversation_agent.find_place", mock_find_place)
+
+    await agent.respond("plan to LaGuardia Terminal B", [], "anon-1")
+
+    mock_find_place.assert_not_awaited()
+    tool_result_content = captured_messages[1][-1]["content"][0]["content"]
+    assert "904242" in tool_result_content
+    assert "LAGUARDIA/TERMINAL B" in tool_result_content
+    assert "Marine Terminal Road" not in tool_result_content
+
+
+@pytest.mark.asyncio
+async def test_plan_route_still_proceeds_with_the_confirmed_od_after_find_place_defers(monkeypatch):
+    # Direct follow-up to the find_place-defers-to-find_stop fix above:
+    # proves the turn doesn't just return the right tool_result for
+    # find_place in isolation -- it still goes on to call plan_route with
+    # the ORIGIN/DESTINATION THE USER ACTUALLY REQUESTED AND CONFIRMED
+    # (41 Mott Street -> the real LAGUARDIA/TERMINAL B stop), unblocked by
+    # the confirmation gate, on this exact 'yes' turn where the bug
+    # originally fired. Uses the real, unmocked get_stop_index() (same
+    # precedent as the test above and
+    # test_plan_route_allowed_once_a_cross_feed_duplicate_stop_is_confirmed)
+    # so the deferred coordinates are real, not a fixture's guess.
+    agent = ConversationAgent()
+    captured_messages = []
+    history = [
+        {"role": "user", "content": "from 41 Mott Street to LaGuardia Terminal B"},
+        {"role": "assistant", "content": "Got it -- from 41 Mott Street to LaGuardia Terminal B. Reply YES if this is correct."},
+    ]
+
+    async def fake_create(messages):
+        captured_messages.append(messages)
+        if len(captured_messages) == 1:
+            return _tool_use_response("find_address", {"address": "41 Mott Street, Manhattan"})
+        if len(captured_messages) == 2:
+            return _tool_use_response("find_place", {"query": "LaGuardia Terminal B"})
+        if len(captured_messages) == 3:
+            return _tool_use_response("plan_route", {
+                "from_lat": 40.715156, "from_lon": -73.998784,
+                "to_lat": 40.772845, "to_lon": -73.872477,
+            })
+        return _text_response("Here's your route.")
+
+    monkeypatch.setattr(agent, "_create", fake_create)
+    monkeypatch.setattr(
+        "app.agents.conversation_agent.geocode_address",
+        AsyncMock(return_value={"lat": 40.715156, "lon": -73.998784}),
+    )
+    mock_find_place = AsyncMock(return_value=[
+        {"lat": 40.7715947, "lon": -73.8850331, "formatted": "LaGuardia Airport Operations Building 30, Marine Terminal Road"},
+    ])
+    monkeypatch.setattr("app.agents.conversation_agent.find_place", mock_find_place)
+    mock_plan_route = AsyncMock(return_value=[])
+    monkeypatch.setattr(agent._otp, "plan_route", mock_plan_route)
+
+    await agent.respond("yes", history, "anon-1")
+
+    mock_find_place.assert_not_awaited()
+    mock_plan_route.assert_awaited_once_with(
+        from_lat=40.715156, from_lon=-73.998784,
+        to_lat=40.772845, to_lon=-73.872477,
+    )
+
+
 # --- Confirmation gate: force no skipping the ask-before-plan step (2026-12-07) ---
 # Real bug, live-reproduced during testing: find_place/find_stop returning an
 # ambiguous or never-before-shown resolution was sometimes fed straight into
