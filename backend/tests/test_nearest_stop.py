@@ -113,6 +113,43 @@ def test_from_gtfs_zips_merges_stops_from_all_zips(tmp_path):
     assert names == {"Roosevelt Island", "Main St / Kissena Blvd", "Fordham Rd"}
 
 
+def test_from_gtfs_zips_dedupes_an_identical_stop_repeated_across_overlapping_zips(tmp_path):
+    # Real, live-reported regression (2026-12-14): the MTA's bus GTFS
+    # repeats a border stop (e.g. LaGuardia Airport/Terminal B, served by
+    # both Manhattan- and Queens-routed buses) verbatim -- same stop_id,
+    # name, and coordinates -- in more than one borough zip. Without
+    # dedup, find_by_name returned the same real stop twice, which
+    # conversation_agent.py's confirmation gate treated as a permanent
+    # two-way ambiguity (see test_conversation_agent.py's
+    # test_plan_route_allowed_once_a_cross_feed_duplicate_stop_is_confirmed),
+    # forcing it to re-ask for confirmation forever instead of ever
+    # calling plan_route.
+    zip_manhattan = tmp_path / "bus_manhattan.zip"
+    zip_queens = tmp_path / "bus_queens.zip"
+    _write_stops_zip(zip_manhattan, [("904417", "LAGUARDIA AIRPORT/TERMINAL B", "40.773042", "-73.872651")])
+    _write_stops_zip(zip_queens, [("904417", "LAGUARDIA AIRPORT/TERMINAL B", "40.773042", "-73.872651")])
+
+    index = StopIndex.from_gtfs_zips([zip_manhattan, zip_queens])
+
+    assert len(index.find_by_name("LaGuardia Airport Terminal B")) == 1
+
+
+def test_from_gtfs_zips_keeps_an_accidental_stop_id_collision_between_different_stops(tmp_path):
+    # A dedup key must require the full (stop_id, stop_name, lat, lon)
+    # tuple to match -- two unrelated stops that happen to share a raw
+    # stop_id across different feeds (no cross-feed uniqueness guarantee
+    # in GTFS) must NOT be merged just because the id collides.
+    zip1 = tmp_path / "subway.zip"
+    zip2 = tmp_path / "bus_queens.zip"
+    _write_stops_zip(zip1, [("127", "Times Sq-42 St", "40.7556", "-73.9870")])
+    _write_stops_zip(zip2, [("127", "Main St / Kissena Blvd", "40.7590", "-73.8300")])
+
+    index = StopIndex.from_gtfs_zips([zip1, zip2])
+
+    names = {s["stop_name"] for s in index.find_by_name("")}
+    assert names == {"Times Sq-42 St", "Main St / Kissena Blvd"}
+
+
 def test_ferry_zip_is_in_the_loaded_gtfs_list():
     from app.gtfs_paths import ALL_ZIP_NAMES
     assert "ferry.zip" in ALL_ZIP_NAMES

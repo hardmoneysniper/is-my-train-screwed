@@ -62,17 +62,37 @@ class StopIndex:
         """Build a combined index from stops.txt inside each of several
         GTFS zip files (e.g. subway.zip + the 6 bus borough zips), merging
         all stops into one list. Mirrors realtime_proxy.py's TripIndex
-        zip-reading pattern; parses rows the same way from_gtfs does."""
+        zip-reading pattern; parses rows the same way from_gtfs does.
+
+        2026-12-14 real bug, found live: the MTA's bus GTFS repeats a
+        stop that sits on a border route (e.g. a LaGuardia Airport stop
+        served by both Manhattan- and Queens-routed buses) verbatim --
+        same stop_id, name, and coordinates -- in more than one borough
+        zip. Without deduping, find_by_name returned the same real stop
+        twice, which conversation_agent.py's confirmation gate then
+        treated as a genuine two-way ambiguity forever (even after the
+        user confirmed it), forcing it to re-ask for confirmation on
+        every turn instead of ever calling plan_route. Deduping on the
+        full (stop_id, stop_name, lat, lon) tuple only merges rows that
+        are byte-for-byte the same real stop -- an accidental stop_id
+        collision between two unrelated agencies with different names/
+        coordinates is still kept as two distinct stops."""
+        seen: set[tuple[str, str, float, float]] = set()
         stops = []
         for zip_path in zip_paths:
             with zipfile.ZipFile(zip_path) as z:
                 with z.open("stops.txt") as f:
                     for row in csv.DictReader(io.TextIOWrapper(f, encoding="utf-8")):
+                        lat, lon = float(row["stop_lat"]), float(row["stop_lon"])
+                        key = (row["stop_id"], row["stop_name"], lat, lon)
+                        if key in seen:
+                            continue
+                        seen.add(key)
                         stops.append({
                             "stop_id": row["stop_id"],
                             "stop_name": row["stop_name"],
-                            "lat": float(row["stop_lat"]),
-                            "lon": float(row["stop_lon"]),
+                            "lat": lat,
+                            "lon": lon,
                         })
         return cls(stops)
 

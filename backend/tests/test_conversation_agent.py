@@ -2471,6 +2471,55 @@ async def test_plan_route_allowed_when_coordinates_match_the_user_location_marke
 
 
 @pytest.mark.asyncio
+async def test_plan_route_allowed_once_a_cross_feed_duplicate_stop_is_confirmed(monkeypatch):
+    # Real, live-reported regression (2026-12-14): "from 41 Mott Street to
+    # LaGuardia Airport/Terminal B" -> user confirms with "yes" -> instead
+    # of calling plan_route, the agent re-asked the SAME confirmation
+    # ("Just to confirm -- ... Did you mean LAGUARDIA AIRPORT/TERMINAL B?")
+    # forever. Root cause: the MTA's real bus GTFS repeats this exact
+    # border stop (same stop_id, name, and coordinates) in both
+    # bus_manhattan.zip and bus_queens.zip, so find_by_name's real,
+    # unmocked result for this query was TWO identical entries, which the
+    # candidate_ambiguous gate (len(points) > 1) treated as a permanent,
+    # unresolvable ambiguity no "yes" could ever clear. Fixed by deduping
+    # identical cross-feed stops in StopIndex.from_gtfs_zips (see
+    # test_nearest_stop.py) -- this test exercises the real, unmocked
+    # get_stop_index() against the real GTFS data to prove the fix holds
+    # end to end, not just at the unit level.
+    agent = ConversationAgent()
+    captured_messages = []
+    history = [
+        {"role": "user", "content": "from 41 Mott Street to LaGuardia Airport/Terminal B"},
+        {"role": "assistant", "content": "Got it -- from 41 Mott Street to LaGuardia Airport/Terminal B. Reply YES if this is correct."},
+    ]
+
+    async def fake_create(messages):
+        captured_messages.append(messages)
+        if len(captured_messages) == 1:
+            return _tool_use_response("find_address", {"address": "41 Mott Street, Manhattan"})
+        if len(captured_messages) == 2:
+            return _tool_use_response("find_stop", {"query": "LaGuardia Airport Terminal B"})
+        if len(captured_messages) == 3:
+            return _tool_use_response("plan_route", {
+                "from_lat": 40.7161, "from_lon": -73.9977,
+                "to_lat": 40.773042, "to_lon": -73.872651,
+            })
+        return _text_response("Here's your route.")
+
+    monkeypatch.setattr(agent, "_create", fake_create)
+    monkeypatch.setattr(
+        "app.agents.conversation_agent.geocode_address",
+        AsyncMock(return_value={"lat": 40.7161, "lon": -73.9977}),
+    )
+    mock_plan_route = AsyncMock(return_value=[])
+    monkeypatch.setattr(agent._otp, "plan_route", mock_plan_route)
+
+    await agent.respond("yes", history, "anon-1")
+
+    mock_plan_route.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_find_place_tool_passes_through_none_on_no_match(monkeypatch):
     agent = ConversationAgent()
     captured_messages = []
